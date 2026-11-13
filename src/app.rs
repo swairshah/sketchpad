@@ -519,6 +519,14 @@ impl Pad {
         Rect::new(-self.viewport.0 / 2.0 / z, self.scroll, self.viewport.0 / z, self.viewport.1 / z)
     }
 
+    /// Whether the pen and fingers are ours: the window is focused and on
+    /// the workspace being shown. The evdev readers see every touch on the
+    /// panel, whichever workspace is up.
+    fn takes_input(&self) -> bool {
+        let shown = self.geometry.lock().ok().and_then(|g| *g).is_none_or(|g| g.shown);
+        self.window_active && shown
+    }
+
     /// Digitizer position (normalized over the built-in display) -> window px.
     fn map_input(&self, nx: f32, ny: f32) -> (f32, f32) {
         match self.geometry.lock().ok().and_then(|g| *g) {
@@ -1486,7 +1494,7 @@ impl Pad {
                 in_range,
                 rubber,
             } => {
-                if !self.window_active {
+                if !self.takes_input() {
                     self.pen_hover = None;
                     self.pen_in_range = false;
                     if self.pen_down {
@@ -1550,7 +1558,7 @@ impl Pad {
             self.gesture = None;
             return false;
         }
-        if !self.window_active || self.pen_in_range || self.pen_down {
+        if !self.takes_input() || self.pen_in_range || self.pen_down {
             if let Some(g) = self.gesture.take() {
                 if g.inking {
                     self.end();

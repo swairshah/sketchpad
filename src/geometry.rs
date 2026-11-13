@@ -18,6 +18,10 @@ pub struct Geometry {
     pub win: (f32, f32, f32, f32),
     /// The display the touch digitizer covers, in global logical coordinates.
     pub screen: (f32, f32, f32, f32),
+    /// Whether the window's workspace is the one showing on a monitor. A
+    /// window on another workspace keeps its position (and is never
+    /// re-rendered, so GPUI's "active" flag goes stale), but must not take ink.
+    pub shown: bool,
 }
 
 impl Geometry {
@@ -67,6 +71,12 @@ fn query(pid: i64) -> Option<Geometry> {
 
     let monitors = hyprctl("monitors")?;
     let monitors = monitors.as_array()?;
+    let id = |v: &Value, k: &str| v.get(k).and_then(|w| w.get("id")).and_then(Value::as_i64);
+    let workspace = id(client, "workspace");
+    let shown = workspace.is_none()
+        || monitors
+            .iter()
+            .any(|m| id(m, "activeWorkspace") == workspace || id(m, "specialWorkspace") == workspace);
     // The digitizer belongs to the built-in panel.
     let mon = monitors
         .iter()
@@ -77,5 +87,6 @@ fn query(pid: i64) -> Option<Geometry> {
     Some(Geometry {
         win: (x, y, w, h),
         screen: (f("x"), f("y"), f("width") / scale, f("height") / scale),
+        shown,
     })
 }
