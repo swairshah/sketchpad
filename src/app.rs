@@ -4106,6 +4106,12 @@ impl Pad {
                     cx.notify();
                 }),
             )
+            // The pointer has left the notebook: nothing there is hovered any more (the rail's tooltip).
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                if this.mouse.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
