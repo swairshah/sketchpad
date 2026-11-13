@@ -137,6 +137,21 @@ const checkpointTool = defineTool({
 	},
 });
 
+const sidePanelTool = defineTool({
+	name: "side_panel",
+	description:
+		"Open (or close) the side panel: a second surface on the right of the notebook, beside the conversation. " +
+		"It opens without taking the keyboard from the human, who can close it with :q.",
+	parameters: Type.Object({
+		open: Type.Optional(Type.Boolean({ description: "true (default) opens the panel, false closes it" })),
+	}),
+	async execute(args) {
+		const result = await canvas("side", { open: args.open ?? true });
+		if (!result?.ok) throw new Error(result?.error ?? "the side panel did not open");
+		return { output: [{ type: "text", text: result.summary ?? "Done." }] };
+	},
+});
+
 // ---------------------------------------------------------------------------------------------- the human's browser
 
 /** `sketchpad browser …`: the human's own Chromium, through its extension, in background tabs. */
@@ -340,6 +355,7 @@ async function main(): Promise<void> {
 			tools: [
 				drawTool,
 				checkpointTool,
+				sidePanelTool,
 				browserSearchTool,
 				browserReadTool,
 				browserOpenTool,

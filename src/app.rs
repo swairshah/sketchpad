@@ -171,6 +171,38 @@ struct InkGroup {
     by_agent: bool,
 }
 
+/// The panel on the right of the notebook (`/side`, or the agent's `side_panel` tool).
+struct Side {
+    /// Keys go to the panel rather than the notebook.
+    focused: bool,
+    /// The `:` line being typed in the panel.
+    command: Option<String>,
+    /// The slide: how far out it was (0 closed .. 1 open) when it last turned, and when.
+    from: f32,
+    since: Instant,
+    open: bool,
+}
+
+const SIDE_SLIDE: f32 = 0.22;
+
+impl Side {
+    /// How far out the panel is right now (0 closed .. 1 open), eased.
+    fn shown(&self) -> f32 {
+        let t = (self.since.elapsed().as_secs_f32() / SIDE_SLIDE).min(1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        let to = if self.open { 1.0 } else { 0.0 };
+        self.from + (to - self.from) * eased
+    }
+
+    fn turn(&mut self, open: bool) {
+        if self.open != open {
+            self.from = self.shown();
+            self.since = Instant::now();
+            self.open = open;
+        }
+    }
+}
+
 pub struct Channels {
     pub input: Receiver<InputEvent>,
     pub agent_events: Receiver<FromAgent>,
@@ -191,7 +223,13 @@ pub struct Pad {
     erase_changed: bool,
     last_erase: Option<(f32, f32)>,
 
+    /// The notebook's part of the window (the side panel takes the rest).
     viewport: (f32, f32),
+    window_w: f32,
+    side: Option<Side>,
+    /// A pen or finger that came down on the side panel: not ink until it lifts.
+    side_pen: bool,
+    side_touch: bool,
     /// The notebook's scale on screen (it shrinks to fit a narrow window).
     zoom: f32,
     /// The human's text size (ctrl+= / ctrl+- / ctrl+0), a factor on `zoom`.
@@ -415,6 +453,10 @@ impl Pad {
             erase_changed: false,
             last_erase: None,
             viewport: (1280.0, 800.0),
+            window_w: 1280.0,
+            side: None,
+            side_pen: false,
+            side_touch: false,
             zoom: 1.0,
             text_scale: settings.get("text_scale").and_then(Value::as_f64).map_or(1.0, |v| v as f32),
             scale: 1.5,
@@ -517,6 +559,110 @@ impl Pad {
     fn view_rect(&self) -> Rect {
         let z = self.zoom;
         Rect::new(-self.viewport.0 / 2.0 / z, self.scroll, self.viewport.0 / z, self.viewport.1 / z)
+    }
+
+    // ------------------------------------------------------------- side panel
+
+    fn open_side(&mut self, focus: bool) {
+        let side = self.side.get_or_insert_with(|| Side { focused: false, command: None, from: 0.0, since: Instant::now(), open: true });
+        side.turn(true);
+        side.focused |= focus;
+    }
+
+    fn close_side(&mut self) {
+        if let Some(side) = &mut self.side {
+            side.turn(false);
+            side.focused = false;
+            side.command = None;
+        }
+    }
+
+    fn side_open(&self) -> bool {
+        self.side.as_ref().is_some_and(|s| s.open)
+    }
+
+    fn side_focused(&self) -> bool {
+        self.side.as_ref().is_some_and(|s| s.open && s.focused)
+    }
+
+    fn focus_side(&mut self, on: bool) {
+        if let Some(side) = self.side.as_mut().filter(|s| s.open) {
+            side.focused = on;
+            side.command = None;
+        }
+    }
+
+    /// The panel's width when fully out.
+    fn side_full_width(&self) -> f32 {
+        (self.window_w * 0.36).clamp(300.0, 520.0).min(self.window_w * 0.6)
+    }
+
+    /// The window width the panel takes from the notebook right now.
+    fn side_width(&self) -> f32 {
+        self.side.as_ref().map_or(0.0, |s| self.side_full_width() * s.shown())
+    }
+
+    /// Window rects of the panel's card and its close button.
+    fn side_layout(&self) -> Option<(Rect, Rect)> {
+        self.side.as_ref()?;
+        let full = self.side_full_width();
+        let card = Rect::new(self.window_w - self.side_width() + 2.0, 10.0, full - 12.0, self.viewport.1 - 20.0);
+        let close = Rect::new(card.x + card.w - 36.0, card.y + 8.0, 26.0, 26.0);
+        Some((card, close))
+    }
+
+    fn in_side(&self, x: f32, y: f32) -> bool {
+        self.side.is_some() && x >= self.viewport.0 && x <= self.window_w && y >= 0.0 && y <= self.viewport.1
+    }
+
+    /// The pen or a finger came down on the panel.
+    fn side_tap(&mut self, x: f32, y: f32) {
+        match self.side_layout() {
+            Some((_, close)) if close.contains(x, y) => self.close_side(),
+            _ => self.focus_side(true),
+        }
+    }
+
+    fn side_key(&mut self, key: &vim::Key, cx: &mut Context<Self>) {
+        let Some(side) = self.side.as_mut() else { return };
+        let Some(mut cmd) = side.command.take() else {
+            if key.ch.as_deref() == Some(":") {
+                side.command = Some(String::new());
+            }
+            return;
+        };
+        match key.key.as_str() {
+            "escape" => {}
+            "backspace" => {
+                if cmd.pop().is_some() {
+                    side.command = Some(cmd);
+                }
+            }
+            "enter" => match cmd.trim() {
+                "" => {}
+                "q" | "q!" | "close" => self.close_side(),
+                "qa" | "qa!" => {
+                    self.save();
+                    cx.quit();
+                }
+                other => self.toast(format!("Not a side panel command: :{other}  (try :q)")),
+            },
+            _ => {
+                if let Some(ch) = key.ch.as_ref().filter(|c| !key.ctrl && !c.chars().any(char::is_control)) {
+                    cmd.push_str(ch);
+                }
+                side.command = Some(cmd);
+            }
+        }
+    }
+
+    /// `/name` typed in the composer: ours if we know it, otherwise a message like any other.
+    fn slash_command(&mut self, cmd: &str) -> bool {
+        match cmd {
+            "side" => self.open_side(true),
+            _ => return false,
+        }
+        true
     }
 
     /// Whether the pen and fingers are ours: the window is focused and on
@@ -890,6 +1036,7 @@ impl Pad {
         let mut grim = std::process::Command::new("grim");
         if let Some(g) = geometry {
             let (x, y, w, h) = g.win;
+            let w = w.min(self.viewport.0);
             grim.args(["-g", &format!("{},{} {}x{}", x.round(), y.round(), w.round(), h.round())]);
         }
         let out = grim.arg("-").output().ok()?;
@@ -919,6 +1066,11 @@ impl Pad {
 
     fn send_message(&mut self) {
         let text = self.editor.text().trim_end().to_owned();
+        if text.trim().strip_prefix('/').is_some_and(|cmd| self.slash_command(cmd)) {
+            self.editor.clear();
+            self.nb.draft.clear();
+            return;
+        }
         if self.send(text, None) {
             self.editor.clear();
             self.nb.draft.clear();
@@ -1215,6 +1367,16 @@ impl Pad {
 
     fn canvas_op(&mut self, op: &str, payload: &Value) -> Value {
         match op {
+            "side" => {
+                if payload.get("open").and_then(Value::as_bool).unwrap_or(true) {
+                    // The human may be typing: the panel opens beside them without taking the keyboard.
+                    self.open_side(false);
+                    json!({"ok": true, "summary": "The side panel is open."})
+                } else {
+                    self.close_side();
+                    json!({"ok": true, "summary": "The side panel is closed."})
+                }
+            }
             "checkpoint" => {
                 let block = self.nb.blocks.len().saturating_sub(1);
                 self.nb.checkpoints.push(Checkpoint {
@@ -1504,6 +1666,15 @@ impl Pad {
                     return true;
                 }
                 let (x, y) = self.map_input(x, y);
+                if self.side_pen || (touching && !self.pen_down && self.in_side(x, y)) {
+                    if !self.side_pen {
+                        self.side_tap(x, y);
+                    }
+                    self.side_pen = touching;
+                    self.pen_hover = None;
+                    self.pen_in_range = in_range;
+                    return true;
+                }
                 let inside = x >= 0.0 && y >= 0.0 && x <= w && y <= h;
                 if !inside && !self.pen_down {
                     // Hovering over another window.
@@ -1576,6 +1747,17 @@ impl Pad {
             )
         });
 
+        if self.gesture.is_none() {
+            if self.side_touch {
+                self.side_touch = n > 0;
+                return false;
+            }
+            if let Some(c) = centroid.filter(|c| self.in_side(c.0, c.1)) {
+                self.side_touch = true;
+                self.side_tap(c.0, c.1);
+                return true;
+            }
+        }
         let Some(g) = self.gesture.as_mut() else {
             if let Some(first) = centroid.filter(|c| c.0 >= 0.0 && c.1 >= 0.0 && c.0 <= w && c.1 <= h) {
                 let fab = self.layout().fab;
@@ -1692,6 +1874,19 @@ impl Pad {
         let ch = ks.key_char.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| ks.key.clone());
         if self.config.is_some() {
             self.config_key(&key, window);
+            cx.notify();
+            return;
+        }
+        // ctrl+w steps between the notebook and the side panel (in insert mode it still deletes a word).
+        let typing = self.editor.mode == Mode::Insert || self.term_focus.is_some() || self.comment.is_some();
+        if m.control && ks.key == "w" && self.side_open() && (self.side_focused() || !typing) {
+            let on = !self.side_focused();
+            self.focus_side(on);
+            cx.notify();
+            return;
+        }
+        if self.side_focused() {
+            self.side_key(&key, cx);
             cx.notify();
             return;
         }
@@ -1940,6 +2135,8 @@ impl Pad {
         match self.editor.handle(&key) {
             vim::Outcome::None => {}
             vim::Outcome::Send => self.send_message(),
+            // :q closes the side panel first, like the last split; again to leave.
+            vim::Outcome::Quit if self.side_open() => self.close_side(),
             vim::Outcome::Quit => {
                 self.save();
                 cx.quit();
@@ -2326,10 +2523,11 @@ impl Pad {
                 self.toast("A fresh notebook (the old one is archived)");
             }
             "top" => self.scroll_target = Some(0.0),
+            "side" => self.open_side(true),
             "config" | "settings" | "set" | "font" | "fonts" | "theme" => self.config = Some(ConfigMenu { row: 0, picker: None }),
             "dark" => self.set_dark(true),
             "light" => self.set_dark(false),
-            other => self.toast(format!("Not a command: :{other}  (try :w :q :new :auto :stop :inkclear :config)")),
+            other => self.toast(format!("Not a command: :{other}  (try :w :q :new :auto :stop :inkclear :config :side)")),
         }
     }
 
@@ -2569,6 +2767,14 @@ impl Pad {
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.05);
         self.last_tick = now;
         let mut dirty = self.animate();
+        if let Some(side) = &self.side {
+            let sliding = side.since.elapsed().as_secs_f32() < SIDE_SLIDE + 0.05;
+            dirty |= sliding;
+            if !sliding && !side.open {
+                self.side = None;
+                dirty = true;
+            }
+        }
         // The comment box being written stays on screen: its bottom (where you type), or its top if it's taller than the view.
         if self.reveal_comment && self.comment.is_some() {
             if let Some((top, bottom)) = self.measured.borrow().comment {
@@ -3868,6 +4074,95 @@ impl Pad {
     /// The composer: just the next row of the thread, free text, edited with vim.
     /// The `:config` card: theme, the three typefaces and text size; or, picking
     /// a typeface, a filtered list of every family on the machine.
+    fn render_side(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let side = self.side.as_ref()?;
+        let (card, close) = self.side_layout()?;
+        let focused = side.focused;
+        let mono_small = |color: u32| div().font_family(mono()).text_size(px(11.0)).text_color(rgb(color));
+        let foot = match &side.command {
+            Some(cmd) => mono_small(p().ink).child(format!(":{cmd}▏")),
+            None if focused => mono_small(p().faint).child(":q close · ctrl+w notebook"),
+            None => mono_small(p().faint).child("ctrl+w focus"),
+        };
+        let el = abs(card)
+            .occlude()
+            .opacity(side.shown())
+            .flex()
+            .flex_col()
+            .rounded(px(16.0))
+            .bg(rgb(p().tray))
+            .border_1()
+            .border_color(rgb(if focused { p().rule_strong } else { p().card_border }))
+            .shadow_lg()
+            .overflow_hidden()
+            .font_family(sans())
+            .text_color(rgb(p().ink))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus.focus(window);
+                    this.focus_side(true);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .h(px(42.0))
+                    .flex_none()
+                    .px(px(16.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(if focused { p().terra } else { p().faint })))
+                    .child(div().font_family(mono()).text_size(px(10.5)).text_color(rgb(p().muted)).child("SIDE")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.0))
+                    .text_color(rgb(p().faint))
+                    .child("Nothing here yet"),
+            )
+            .child(
+                div()
+                    .h(px(STATUS_H))
+                    .flex_none()
+                    .px(px(16.0))
+                    .flex()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(rgb(p().rule))
+                    .child(foot),
+            )
+            .child(
+                abs(close.relative_to(card))
+                    .id("side-close")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.0))
+                    .text_size(px(16.0))
+                    .text_color(rgb(p().muted))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p().sunken)))
+                    .child("×")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.close_side();
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+            );
+        Some(el.into_any_element())
+    }
+
     fn render_config(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(config) = &self.config else { return div().into_any_element() };
         let hint = |text: &'static str| div().font_family(mono()).text_size(px(11.0)).text_color(rgb(p().faint)).child(text);
@@ -4124,7 +4419,7 @@ impl Pad {
         let (rows, line_xs) = editor_layout(window, &self.editor, COL_W - EDITOR_GUTTER);
         self.rows = rows;
         self.line_xs = line_xs;
-        let show = self.window_active && self.thread.is_none() && self.comment.is_none() && self.term_focus.is_none();
+        let show = self.window_active && !self.side_focused() && self.thread.is_none() && self.comment.is_none() && self.term_focus.is_none();
         let placeholder = if self.nb.blocks.is_empty() { "Think out loud. Draw anywhere." } else { "Reply…" };
         let text = editor_view(&self.editor, &self.rows, &self.line_xs, show, placeholder, "cursor");
         let m = self.measured.clone();
@@ -4144,7 +4439,8 @@ impl Pad {
 impl Render for Pad {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
-        self.viewport = (f32::from(size.width), f32::from(size.height));
+        self.window_w = f32::from(size.width);
+        self.viewport = ((self.window_w - self.side_width()).max(1.0), f32::from(size.height));
         // A narrow window shows the whole notebook smaller instead of cropping it,
         // so handwriting stays where it was written relative to the text.
         self.zoom = ((self.viewport.0 - 70.0) / (COL_W + 140.0)).clamp(0.5, 1.0) * self.text_scale;
@@ -4207,6 +4503,7 @@ impl Render for Pad {
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, window, cx| {
                     this.focus.focus(window);
+                    this.focus_side(false);
                     let (x, y) = (f32::from(e.position.x), f32::from(e.position.y));
                     // The mouse never draws: only the pen and fingers make marks.
                     if let Some(action) = this.hit(x, y) {
@@ -4742,7 +5039,15 @@ impl Render for Pad {
             );
         }
 
-        root
+        // The notebook keeps the left of the window; the side panel, while out, the right.
+        let Some(side) = self.render_side(cx) else { return root.into_any_element() };
+        div()
+            .relative()
+            .size_full()
+            .bg(rgb(p().paper))
+            .child(div().absolute().left(px(0.0)).top(px(0.0)).w(px(w)).h_full().child(root))
+            .child(side)
+            .into_any_element()
     }
 }
 
