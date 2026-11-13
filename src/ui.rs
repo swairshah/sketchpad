@@ -121,7 +121,7 @@ fn slots() -> Vec<Slot> {
     v
 }
 
-pub const FAB: f32 = 54.0;
+pub const FAB: f32 = 44.0;
 
 pub struct Layout {
     pub dock: Dock,

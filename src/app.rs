@@ -4655,10 +4655,12 @@ impl Render for Pad {
             let open = self.tray_open;
             let dragging = self.fab_press.as_ref().is_some_and(|p| p.moved)
                 || self.gesture.as_ref().is_some_and(|g| g.fab.is_some() && g.moved > 8.0);
+            // The pencil's tip shows the ink as stored: charcoal stays dark on the pale dark-mode button.
+            let lead = if theme::dark() { COLORS[self.color] } else { ink_color };
             root = root.child(
                 abs(fab)
                     .rounded_full()
-                    .bg(rgb(p().ink_dark))
+                    .bg(rgb(p().fab))
                     .shadow_lg()
                     .when(dragging, |d| d.opacity(0.85))
                     .child(
@@ -4685,7 +4687,7 @@ impl Render for Pad {
                                     let at = |t: f32, s: f32| (tip.0 + dx * t + nx * s, tip.1 + dy * t + ny * s);
                                     ui::paint_polygon(window, &[at(7.0, -3.4), at(22.0, -3.4), at(22.0, 3.4), at(7.0, 3.4)], 0xf2c14e, 1.0);
                                     ui::paint_polygon(window, &[at(0.0, 0.0), at(7.0, -3.4), at(7.0, 3.4)], 0xeed6ad, 1.0);
-                                    ui::paint_polygon(window, &[at(0.0, 0.0), at(3.0, -1.5), at(3.0, 1.5)], ink_color, 1.0);
+                                    ui::paint_polygon(window, &[at(0.0, 0.0), at(3.0, -1.5), at(3.0, 1.5)], lead, 1.0);
                                     ui::paint_polygon(window, &[at(22.0, -3.4), at(25.0, -3.4), at(25.0, 3.4), at(22.0, 3.4)], 0xef9d9d, 1.0);
                                 }
                             },

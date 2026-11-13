@@ -40,6 +40,8 @@ pub struct Palette {
     pub divider: u32,
     /// Hand-drawn tray icons (undo, redo, keyboard).
     pub icon: u32,
+    /// The floating button.
+    pub fab: u32,
     pub pi_bg: u32,
     pub pi_bg_listen: u32,
     pub error: u32,
@@ -71,6 +73,7 @@ pub const LIGHT: Palette = Palette {
     card_text: 0x6f665a,
     divider: 0xe3dbcb,
     icon: 0x5b5348,
+    fab: 0x2a2722,
     pi_bg: 0xf1e9db,
     pi_bg_listen: 0xf6dccf,
     error: 0xb3412e,
@@ -105,6 +108,7 @@ pub const DARK: Palette = Palette {
     card_text: 0xa89f91,
     divider: 0x3d3831,
     icon: 0xc2baab,
+    fab: 0xa8a092,
     pi_bg: 0x34302a,
     pi_bg_listen: 0x4a3229,
     error: 0xe0705c,
