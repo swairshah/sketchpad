@@ -185,6 +185,17 @@ fn ago(t: std::time::SystemTime) -> String {
     }
 }
 
+/// Dictation through voxtype, driven by the send button.
+#[derive(Clone, Copy, PartialEq)]
+enum Voice {
+    Idle,
+    Recording(Instant),
+    Transcribing,
+}
+
+/// How long a press on the send button is held before it starts recording.
+const LONG_PRESS: Duration = Duration::from_millis(500);
+
 /// A finger on the code: drags scroll it, a tap moves the cursor.
 struct CodeTouch {
     start: (f32, f32),
@@ -420,6 +431,12 @@ pub struct Pad {
     code_ask: Option<CodeAsk>,
     /// The list of notebooks on the left, while open.
     notebooks: Option<NotebookList>,
+    /// The send button is held (since when), and whether holding it already started a recording.
+    send_press: Option<Instant>,
+    send_long: bool,
+    voice: Voice,
+    /// The transcript on its way back from voxtype.
+    voice_rx: Option<Receiver<Result<String, String>>>,
 }
 
 /// The agent's model when none was picked (keep in step with agent/notebook-agent.ts).
@@ -603,7 +620,8 @@ impl Pad {
             agent_down: None,
             msg_open,
             anims: VecDeque::new(),
-            listen: load_settings().get("listen").and_then(Value::as_bool).unwrap_or(true),
+            // Replies come when you ask (the send button); `:auto` lets Jev answer pauses in handwriting.
+            listen: load_settings().get("auto_reply").and_then(Value::as_bool).unwrap_or(false),
             jev: None,
             jev_note: None,
             jev_pending: None,
@@ -648,6 +666,10 @@ impl Pad {
             code_checked: Instant::now(),
             code_ask: None,
             notebooks: None,
+            send_press: None,
+            send_long: false,
+            voice: Voice::Idle,
+            voice_rx: None,
         };
         // The agent shows this notebook's conversation. A notebook from before each had its own uses the first one.
         if pad.nb.conversation.is_none() && !pad.nb.blocks.is_empty() {
@@ -1485,6 +1507,10 @@ impl Pad {
         self.last_action = Some((action, Instant::now()));
         match action {
             Action::Pi => self.pi_press = Some(Instant::now()),
+            Action::SendButton => {
+                self.send_press = Some(Instant::now());
+                self.send_long = false;
+            }
             Action::ToggleTray => {
                 let fab = self.layout().fab;
                 self.fab_press = Some(FabPress {
@@ -1521,12 +1547,95 @@ impl Pad {
         if let Some(at) = self.pi_press.take() {
             self.pi_tap(at.elapsed());
         }
+        if self.send_press.take().is_some() && !std::mem::take(&mut self.send_long) {
+            self.send_tap();
+        }
+    }
+
+    /// A tap on the send button: stop a recording (its words go in the composer), or send.
+    fn send_tap(&mut self) {
+        match self.voice {
+            Voice::Recording(_) => self.stop_dictation(),
+            Voice::Transcribing => self.toast("Still transcribing…"),
+            Voice::Idle => self.send_message(),
+        }
+    }
+
+    fn voice_file() -> PathBuf {
+        std::env::temp_dir().join(format!("sketchpad-voice-{}.txt", std::process::id()))
+    }
+
+    /// Long press on the send button: voxtype records until the next tap.
+    fn start_dictation(&mut self) {
+        let file = Self::voice_file();
+        let _ = std::fs::remove_file(&file);
+        let out = std::process::Command::new("voxtype")
+            .args(["record", "start", &format!("--file={}", file.display()), "--no-osd", "--no-auto-submit", "--no-smart-auto-submit"])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                self.voice = Voice::Recording(Instant::now());
+                self.toast("Listening… tap the button to stop");
+            }
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+                self.toast(if err.is_empty() { "voxtype could not start recording (is its daemon running?)".to_owned() } else { format!("voxtype: {err}") });
+            }
+            Err(_) => self.toast("Dictation needs voxtype (not found)"),
+        }
+    }
+
+    /// Stop recording; voxtype transcribes in the background and the words land in the composer.
+    fn stop_dictation(&mut self) {
+        self.voice = Voice::Transcribing;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.voice_rx = Some(rx);
+        std::thread::spawn(move || {
+            let out = std::process::Command::new("voxtype").args(["record", "stop", "--wait", "--json", "--timeout", "120"]).output();
+            let result = match out {
+                Err(e) => Err(format!("voxtype: {e}")),
+                Ok(o) => {
+                    let v: Value = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
+                    match (o.status.code(), v.get("text").and_then(Value::as_str)) {
+                        (Some(0), Some(t)) => Ok(t.to_owned()),
+                        (Some(3), _) => Ok(String::new()),
+                        _ => Err(v
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("voxtype could not transcribe: {}", String::from_utf8_lossy(&o.stderr).trim()))),
+                    }
+                }
+            };
+            let _ = std::fs::remove_file(Self::voice_file());
+            let _ = tx.send(result);
+        });
+    }
+
+    /// The words of a dictation, at the end of the composer, ready to send with the next tap.
+    fn insert_dictation(&mut self, text: &str) {
+        let text = text.trim();
+        let mut draft = self.editor.text();
+        if !draft.trim().is_empty() && !draft.ends_with([' ', '\n']) {
+            draft.push(' ');
+        }
+        draft.push_str(text);
+        self.editor.set_text(&draft);
+        self.editor.row = self.editor.lines.len() - 1;
+        self.editor.col = self.editor.lines[self.editor.row].len();
+        self.editor.mode = Mode::Insert;
+        self.nb.draft = draft;
+        self.thread = None;
+        self.focus_side(false);
+        self.follow = true;
+        self.scroll_target = Some(f32::MAX);
+        self.touch();
     }
 
     fn pi_tap(&mut self, held: Duration) {
         if held >= Duration::from_millis(550) {
             self.listen = !self.listen;
-            save_setting("listen", json!(self.listen));
+            save_setting("auto_reply", json!(self.listen));
             self.toast(if self.listen {
                 "Pauses in your handwriting will be read"
             } else {
@@ -1588,6 +1697,7 @@ impl Pad {
             Action::Allow => self.decide(true),
             Action::Deny => self.decide(false),
             Action::Notebooks => self.toggle_notebooks(),
+            Action::SendButton => self.send_tap(),
             Action::OpenNotebook(row) => {
                 // Tapping elsewhere while a row asks "delete?" just lets go of the question.
                 if self.notebooks.as_mut().and_then(|l| l.confirm.take()).is_none() {
@@ -2688,6 +2798,11 @@ impl Pad {
                     last_at: Instant::now(),
                     velocity: 0.0,
                 });
+                // A finger held on the send button: a long press records.
+                if n == 1 && self.hit(first.0, first.1) == Some(Action::SendButton) {
+                    self.send_press = Some(Instant::now());
+                    self.send_long = false;
+                }
                 if inking {
                     self.stroke_by_pen = false;
                     let (dx, dy) = self.to_doc(first.0, first.1);
@@ -2700,6 +2815,11 @@ impl Pad {
 
         let Some(c) = centroid else {
             let g = self.gesture.take().unwrap();
+            // Off the send button: it was a drag, not a tap.
+            if self.send_press.is_some() && (g.moved >= 14.0 || g.max_contacts > 1) {
+                self.send_press = None;
+                self.send_long = false;
+            }
             if g.inking {
                 self.end();
                 return true;
@@ -2718,7 +2838,9 @@ impl Pad {
             }
             if g.max_contacts == 1 && g.moved < 14.0 {
                 if let Some(action) = self.hit(g.start_pos.0, g.start_pos.1) {
-                    if action == Action::Pi {
+                    if action == Action::SendButton {
+                        self.release();
+                    } else if action == Action::Pi {
                         self.pi_tap(g.start.elapsed());
                     } else if g.start.elapsed() < Duration::from_millis(700) {
                         self.press(action, g.start_pos, cx);
@@ -3055,6 +3177,14 @@ impl Pad {
                 }
                 self.g_pressed = Some(Instant::now());
             }
+        }
+        // Esc while dictating: throw the recording away.
+        if matches!(self.voice, Voice::Recording(_)) && ks.key == "escape" {
+            let _ = std::process::Command::new("voxtype").args(["record", "cancel"]).output();
+            self.voice = Voice::Idle;
+            self.toast("Recording dropped");
+            cx.notify();
+            return;
         }
         // Esc in normal mode lets go of the code being asked about.
         if self.code_ask.is_some() && ks.key == "escape" && self.editor.mode == Mode::Normal && self.editor.pending_keys().is_empty() {
@@ -3935,6 +4065,34 @@ impl Pad {
                 self.side = None;
                 dirty = true;
             }
+        }
+        // The send button held long enough: start dictating, there and then (the release won't send).
+        if let Some(t) = self.send_press {
+            if !self.send_long && t.elapsed() >= LONG_PRESS {
+                self.send_long = true;
+                match self.voice {
+                    Voice::Idle => self.start_dictation(),
+                    Voice::Recording(_) => self.stop_dictation(),
+                    Voice::Transcribing => {}
+                }
+                dirty = true;
+            }
+        }
+        // A transcript back from voxtype: into the composer.
+        if let Some(result) = self.voice_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.voice_rx = None;
+            self.voice = Voice::Idle;
+            match result {
+                Ok(text) if !text.trim().is_empty() => self.insert_dictation(&text),
+                Ok(_) => self.toast("Didn't catch anything"),
+                Err(e) => self.toast(e),
+            }
+            dirty = true;
+        }
+        // The recording's clock, once a second.
+        if let Voice::Recording(since) = self.voice {
+            let ms = since.elapsed().as_millis() % 1000;
+            dirty |= ms < 16;
         }
         // The code editor: autosave after a pause, take changes made on disk, fade the agent's edit flashes.
         let mut note = None;
@@ -5512,6 +5670,83 @@ impl Pad {
         col.into_any_element()
     }
 
+    /// The send button, bottom right: tap sends; hold to dictate; while recording, a tap stops.
+    fn render_send_button(&self, w: f32, h: f32) -> AnyElement {
+        const SIZE: f32 = 46.0;
+        let m = self.measured.clone();
+        let ready = !self.editor.is_empty() || !self.ink_changes().is_empty();
+        let (bg, label): (u32, Option<String>) = match self.voice {
+            Voice::Recording(since) => {
+                let s = since.elapsed().as_secs();
+                (0xd33f3f, Some(format!("{}:{:02}  tap to stop", s / 60, s % 60)))
+            }
+            Voice::Transcribing => (p().muted, Some("transcribing…".to_owned())),
+            Voice::Idle if ready => (p().terra, None),
+            Voice::Idle => (p().ink_dark, None),
+        };
+        let held = self.send_press.is_some() && !self.send_long;
+        let icon: AnyElement = match self.voice {
+            Voice::Recording(_) => div()
+                .w(px(14.0))
+                .h(px(14.0))
+                .rounded(px(3.0))
+                .bg(rgb(0xffffff))
+                .with_animation("rec", Animation::new(Duration::from_millis(1200)).repeat().with_easing(pulsating_between(0.45, 1.0)), |el, t| el.opacity(t))
+                .into_any_element(),
+            Voice::Transcribing => div()
+                .text_size(px(18.0))
+                .text_color(rgb(p().paper))
+                .child("…")
+                .with_animation("tx", Animation::new(Duration::from_millis(900)).repeat().with_easing(pulsating_between(0.3, 1.0)), |el, t| el.opacity(t))
+                .into_any_element(),
+            Voice::Idle => div().text_size(px(20.0)).text_color(rgb(p().paper)).child("↑").into_any_element(),
+        };
+        let right = 70.0;
+        let bottom = STATUS_H + 22.0;
+        let mut el = div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(h - bottom - SIZE))
+            .w(px(w - right))
+            .h(px(SIZE))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(10.0));
+        if let Some(label) = label {
+            el = el.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .bg(tint(p().tray, 0xee))
+                    .font_family(mono())
+                    .text_size(px(12.0))
+                    .text_color(rgb(p().ink2))
+                    .child(label),
+            );
+        }
+        el.child(
+            div()
+                .id("send-button")
+                .relative()
+                .w(px(SIZE))
+                .h(px(SIZE))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(bg))
+                .shadow_md()
+                .cursor_pointer()
+                .when(held, |d| d.opacity(0.8))
+                .child(icon)
+                // Pen, finger and mouse all land here through the hit list.
+                .child(probe(move |b| m.borrow_mut().hits.push((screen_rect(b), Action::SendButton)))),
+        )
+        .into_any_element()
+    }
+
     fn render_notebooks_button(&self) -> AnyElement {
         let m = self.measured.clone();
         let line = || div().w(px(14.0)).h(px(1.6)).rounded(px(1.0)).bg(rgb(p().muted));
@@ -6866,6 +7101,7 @@ impl Render for Pad {
         }
 
         // ---- the notebooks: a button at the top left, and the list when open
+        root = root.child(self.render_send_button(w, h));
         root = root.child(self.render_notebooks_button());
         if self.notebooks.is_some() {
             root = root.child(self.render_notebooks(h, cx));

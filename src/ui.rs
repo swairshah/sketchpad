@@ -98,6 +98,9 @@ pub enum Action {
     Notebooks,
     /// A row of that list: 0 is "new notebook", 1 the open one, then the others.
     OpenNotebook(usize),
+    /// The send button on the right: tap sends; long press dictates (voxtype), tap again to stop and
+    /// put the words in the composer.
+    SendButton,
     /// The × on a row: ask whether to delete that notebook.
     DeleteNotebook(usize),
     /// The answer: delete it, or keep it.
