@@ -137,6 +137,8 @@ impl CodeGeom {
 }
 
 const SIDE_HEAD: f32 = 42.0;
+/// Width of the notebook list on the left.
+const NOTEBOOKS_W: f32 = 360.0;
 /// Space above the first line of code.
 const CODE_TOP: f32 = 8.0;
 
@@ -144,6 +146,43 @@ const CODE_TOP: f32 = 8.0;
 struct CodeAsk {
     label: String,
     excerpt: String,
+}
+
+/// The list of notebooks (left), while it is open: the ones put away, and the selected row
+/// (0 is "new notebook", 1 the open one, then `entries`).
+struct NotebookList {
+    entries: Vec<notebook::Entry>,
+    sel: usize,
+    /// The row asking "delete this notebook?".
+    confirm: Option<usize>,
+}
+
+/// "just now", "5 min ago", "3 h ago", "2 days ago", or the date.
+fn ago(t: std::time::SystemTime) -> String {
+    let secs = std::time::SystemTime::now().duration_since(t).map_or(0, |d| d.as_secs());
+    match secs {
+        0..60 => "just now".to_owned(),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86_400 => format!("{} h ago", secs / 3600),
+        86_400..604_800 => match secs / 86_400 {
+            1 => "yesterday".to_owned(),
+            d => format!("{d} days ago"),
+        },
+        _ => {
+            // Days since the epoch to a civil date (Howard Hinnant's algorithm).
+            let days = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400) as i64 + 719_468;
+            let era = days.div_euclid(146_097);
+            let doe = days - era * 146_097;
+            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let y = yoe + era * 400 + i64::from(m <= 2);
+            const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            format!("{} {d}, {y}", MONTHS[(m - 1) as usize])
+        }
+    }
 }
 
 /// A finger on the code: drags scroll it, a tap moves the cursor.
@@ -379,6 +418,8 @@ pub struct Pad {
     code_checked: Instant,
     /// The next message asks about this part of the code.
     code_ask: Option<CodeAsk>,
+    /// The list of notebooks on the left, while open.
+    notebooks: Option<NotebookList>,
 }
 
 /// The agent's model when none was picked (keep in step with agent/notebook-agent.ts).
@@ -606,7 +647,13 @@ impl Pad {
             code_drag: None,
             code_checked: Instant::now(),
             code_ask: None,
+            notebooks: None,
         };
+        // The agent shows this notebook's conversation. A notebook from before each had its own uses the first one.
+        if pad.nb.conversation.is_none() && !pad.nb.blocks.is_empty() {
+            pad.nb.conversation = Some("root".to_owned());
+        }
+        let _ = pad.agent.send(ToAgent::Open { conversation: pad.nb.conversation.clone(), handoff: None });
         if let Some(saved) = pad.nb.code.clone() {
             match code::Doc::restore(&saved) {
                 Ok(doc) => {
@@ -784,6 +831,7 @@ impl Pad {
             "enter" => match cmd.trim() {
                 "" => {}
                 "q" | "q!" | "close" => self.close_side(),
+                "list" | "list notebooks" | "notebooks" | "ls" | "nb" | "buffers" => self.toggle_notebooks(),
                 "qa" | "qa!" => {
                     self.save();
                     cx.quit();
@@ -1061,6 +1109,8 @@ impl Pad {
                 }
             }
             "noh" | "nohlsearch" => {}
+            "list" | "notebooks" | "ls" | "nb" | "buffers" => self.toggle_notebooks(),
+            "new" | "enew" => self.switch_notebook(None),
             other => self.toast(format!("Not a code command: :{other}  (try :w :q :e <file> :<line> :inkclear)")),
         }
     }
@@ -1282,7 +1332,8 @@ impl Pad {
     fn hit(&self, x: f32, y: f32) -> Option<Action> {
         self.layout().hit(x, y).or_else(|| {
             let m = self.measured.borrow();
-            m.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, a)| *a)
+            // The smallest target under the point: a button inside a row wins over the row.
+            m.hits.iter().filter(|(r, _)| r.contains(x, y)).min_by(|a, b| (a.0.w * a.0.h).total_cmp(&(b.0.w * b.0.h))).map(|(_, a)| *a)
         }).or_else(|| self.rail_hit(x, y))
     }
 
@@ -1536,6 +1587,15 @@ impl Pad {
             Action::Skip => self.finish_figure(json!({"status": "skipped"}), "Skipped", cx),
             Action::Allow => self.decide(true),
             Action::Deny => self.decide(false),
+            Action::Notebooks => self.toggle_notebooks(),
+            Action::OpenNotebook(row) => {
+                // Tapping elsewhere while a row asks "delete?" just lets go of the question.
+                if self.notebooks.as_mut().and_then(|l| l.confirm.take()).is_none() {
+                    self.open_row(row);
+                }
+            }
+            Action::DeleteNotebook(row) => self.ask_delete(row),
+            Action::ConfirmDelete(yes) => self.confirm_delete(yes),
             Action::Jump(block) => {
                 if let Some(&(top, _)) = self.measured.borrow().blocks.get(block) {
                     self.scroll_target = Some((top - 90.0).max(0.0));
@@ -1971,6 +2031,10 @@ impl Pad {
                     *error = Some(e.clone());
                 }
                 self.toast(e);
+            }
+            FromAgent::Conversation(id) => {
+                self.nb.conversation = Some(id);
+                self.touch();
             }
             FromAgent::Exited(e) => {
                 self.agent_busy = false;
@@ -2478,6 +2542,15 @@ impl Pad {
                     return true;
                 }
                 let (x, y) = self.map_input(x, y);
+                // The notebook list is open: the pen picks a row, or closes it; it doesn't ink.
+                if self.notebooks.is_some() && touching && !self.pen_down && self.hit(x, y).is_none() {
+                    if x > NOTEBOOKS_W + 10.0 {
+                        self.notebooks = None;
+                    }
+                    self.pen_down = true;
+                    self.pen_on_chrome = true;
+                    return true;
+                }
                 // On the code: ink stays with the code it marks.
                 if self.code_pen || (!self.pen_down && !self.side_pen && self.in_code(x, y)) {
                     self.pen_hover = None;
@@ -2597,7 +2670,11 @@ impl Pad {
             if let Some(first) = centroid.filter(|c| c.0 >= 0.0 && c.1 >= 0.0 && c.0 <= w && c.1 <= h) {
                 let fab = self.layout().fab;
                 let on_fab = fab.contains(first.0, first.1);
-                let on_chrome = on_fab || self.is_chrome(first.0, first.1);
+                // The notebook list is open: a touch outside it closes it, and never inks.
+                if self.notebooks.is_some() && self.hit(first.0, first.1).is_none() && first.0 > NOTEBOOKS_W + 10.0 {
+                    self.notebooks = None;
+                }
+                let on_chrome = on_fab || self.is_chrome(first.0, first.1) || self.notebooks.is_some();
                 let inking = n == 1 && !on_chrome;
                 self.gesture = Some(Gesture {
                     start: Instant::now(),
@@ -2709,6 +2786,18 @@ impl Pad {
         let ch = ks.key_char.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| ks.key.clone());
         if self.config.is_some() {
             self.config_key(&key, window);
+            cx.notify();
+            return;
+        }
+        // ctrl+o: the notebooks.
+        if m.control && ks.key == "o" {
+            self.toggle_notebooks();
+            cx.notify();
+            return;
+        }
+        if self.notebooks.is_some() {
+            let key = vim::Key { key: if ks.key_char.as_deref() == Some("G") { "G".into() } else { ks.key.clone() }, ..key };
+            self.notebooks_key(&key);
             cx.notify();
             return;
         }
@@ -3347,22 +3436,8 @@ impl Pad {
                 self.nb.notes.clear();
                 self.toast("Ink cleared (ctrl+z brings it back)");
             }
-            "new" | "enew" => {
-                let archive = notebook::data_dir().join(format!(
-                    "notebook-{}.json",
-                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-                ));
-                let _ = self.nb.save(&archive);
-                self.nb = Notebook { version: 2, ..Notebook::default() };
-                self.terms.clear();
-                self.term_focus = None;
-                self.removed = None;
-                self.history = History::default();
-                *self.sent_ink.borrow_mut() = None;
-                let _ = self.agent.send(ToAgent::Reset);
-                self.scroll = 0.0;
-                self.toast("A fresh notebook (the old one is archived)");
-            }
+            "new" | "enew" => self.switch_notebook(None),
+            "list" | "list notebooks" | "notebooks" | "ls" | "nb" | "buffers" => self.toggle_notebooks(),
             "top" => self.scroll_target = Some(0.0),
             "side" => self.open_side(true),
             "progress" | "skills" => self.show_progress(true),
@@ -3374,7 +3449,185 @@ impl Pad {
             "config" | "settings" | "set" | "font" | "fonts" | "theme" => self.config = Some(ConfigMenu { row: 0, picker: None }),
             "dark" => self.set_dark(true),
             "light" => self.set_dark(false),
-            other => self.toast(format!("Not a command: :{other}  (try :w :q :new :auto :stop :inkclear :config :side :code :progress)")),
+            other => self.toast(format!("Not a command: :{other}  (try :w :q :new :list :auto :stop :inkclear :config :side :code :progress)")),
+        }
+    }
+
+    // ------------------------------------------------------------- notebooks
+
+    fn toggle_notebooks(&mut self) {
+        self.notebooks = match self.notebooks {
+            Some(_) => None,
+            None => Some(NotebookList { entries: self.other_notebooks(), sel: 1, confirm: None }),
+        };
+    }
+
+    /// The notebooks in the list besides the open one (its own file, if it has one, is not listed twice).
+    fn other_notebooks(&self) -> Vec<notebook::Entry> {
+        let open = self.nb.file.clone();
+        notebook::list().into_iter().filter(|e| Some(&e.file) != open.as_ref()).collect()
+    }
+
+    /// The × on a row (or x / d): ask first.
+    fn ask_delete(&mut self, row: usize) {
+        if let Some(list) = self.notebooks.as_mut().filter(|_| row >= 1) {
+            list.sel = row;
+            list.confirm = Some(row);
+        }
+    }
+
+    /// Delete the notebook the list asked about. It goes to the trash folder (data dir/trash), not
+    /// gone for good; deleting the open one leaves a new notebook open.
+    fn confirm_delete(&mut self, yes: bool) {
+        let Some(row) = self.notebooks.as_mut().and_then(|l| l.confirm.take()) else { return };
+        if !yes {
+            return;
+        }
+        let dir = notebook::data_dir();
+        let trash = dir.join("trash");
+        let _ = std::fs::create_dir_all(&trash);
+        let file = if row == 1 {
+            if self.agent_busy {
+                return self.toast("Wait for the reply (or :stop it) before deleting this notebook");
+            }
+            let title = notebook::title_of(&self.nb.blocks);
+            let name = self.nb.file.clone().unwrap_or_else(notebook::new_file_name);
+            let _ = self.nb.save(&trash.join(&name));
+            let _ = std::fs::remove_file(dir.join(&name));
+            // The next notebook in the list takes its place (a new one only when none is left), and this
+            // one is not put back in the list on the way out.
+            let next = self.notebooks.as_ref().and_then(|l| l.entries.first()).map(|e| e.file.clone());
+            self.nb = Notebook { version: 2, ..Notebook::default() };
+            self.switch_notebook(next);
+            self.toast(format!("Deleted “{title}”"));
+            return;
+        } else {
+            match self.notebooks.as_ref().and_then(|l| l.entries.get(row - 2)) {
+                Some(e) => (e.file.clone(), e.title.clone()),
+                None => return,
+            }
+        };
+        let (name, title) = file;
+        match std::fs::rename(dir.join(&name), trash.join(&name)) {
+            Ok(()) => {
+                if let Some(list) = self.notebooks.as_mut() {
+                    list.entries.remove(row - 2);
+                    list.sel = list.sel.min(list.entries.len() + 1);
+                }
+                self.toast(format!("Deleted “{title}”"));
+            }
+            Err(e) => self.toast(format!("Could not delete it: {e}")),
+        }
+    }
+
+    /// Open a row of the notebook list.
+    fn open_row(&mut self, row: usize) {
+        let file = match row {
+            0 => None,
+            1 => {
+                self.notebooks = None;
+                return;
+            }
+            i => match self.notebooks.as_ref().and_then(|l| l.entries.get(i - 2)) {
+                Some(e) => Some(e.file.clone()),
+                None => return,
+            },
+        };
+        self.switch_notebook(file);
+    }
+
+    /// Put the open notebook away and open another (`None`: a new one). Each keeps its own conversation
+    /// with the agent; the code editor stays as it is.
+    fn switch_notebook(&mut self, file: Option<String>) {
+        if self.agent_busy {
+            return self.toast("Wait for the reply (or :stop it) before changing notebooks");
+        }
+        self.flush_anims();
+        self.save();
+        let dir = notebook::data_dir();
+        let empty = self.nb.blocks.is_empty() && self.nb.ink.is_empty() && self.nb.notes.is_empty();
+        if !empty {
+            let name = self.nb.file.clone().unwrap_or_else(notebook::new_file_name);
+            self.nb.file = Some(name.clone());
+            if let Err(e) = self.nb.save(&dir.join(&name)) {
+                return self.toast(format!("Could not put this notebook away: {e}"));
+            }
+        }
+        let (mut nb, toast) = match &file {
+            Some(f) => {
+                let path = dir.join(f);
+                if !path.exists() {
+                    return self.toast(format!("{f} is gone"));
+                }
+                let nb = Notebook::load(&path);
+                let title = notebook::title_of(&nb.blocks);
+                (nb, format!("Opened “{title}”"))
+            }
+            None => (Notebook { version: 2, ..Notebook::default() }, "A new notebook".to_owned()),
+        };
+        nb.file = file;
+        // From before notebooks kept their own conversations: the agent starts from its transcript.
+        let handoff = (nb.conversation.is_none() && !nb.blocks.is_empty()).then(|| notebook::transcript(&nb.blocks));
+        let _ = self.agent.send(ToAgent::Open { conversation: nb.conversation.clone(), handoff });
+        self.nb = nb;
+        self.notebooks = None;
+        self.progress = self.nb.skills.as_ref().is_some_and(|m| m.open);
+        if self.progress {
+            self.open_side(false);
+        } else if self.code.is_none() {
+            self.close_side();
+        }
+        self.terms.clear();
+        self.term_focus = None;
+        self.removed = None;
+        self.thread = None;
+        self.comment = None;
+        self.sel_from = None;
+        self.code_ask = None;
+        self.confirm = None;
+        self.history = History::default();
+        *self.sent_ink.borrow_mut() = None;
+        self.editor.set_text(&self.nb.draft);
+        self.editor.row = self.editor.lines.len() - 1;
+        self.editor.col = self.editor.lines[self.editor.row].len();
+        self.editor.mode = Mode::Insert;
+        // The code stays open; this notebook's conversation hasn't seen it as it is now.
+        if let Some(doc) = self.code.as_mut() {
+            doc.told = 0;
+            doc.seen_ink.clear();
+            doc.sent_ink = None;
+        }
+        self.scroll = 0.0;
+        self.follow = true;
+        self.scroll_target = Some(f32::MAX);
+        self.save();
+        self.toast(toast);
+    }
+
+    /// Keys while the notebook list is open.
+    fn notebooks_key(&mut self, key: &vim::Key) {
+        let Some(list) = self.notebooks.as_mut() else { return };
+        let last = list.entries.len() + 1;
+        // Asking whether to delete: y deletes, anything else keeps it.
+        if list.confirm.is_some() {
+            return self.confirm_delete(key.key == "y" || key.key == "enter");
+        }
+        match key.key.as_str() {
+            "x" | "d" | "delete" | "backspace" => {
+                let row = list.sel;
+                self.ask_delete(row);
+            }
+            "escape" | "q" => self.notebooks = None,
+            "j" | "down" | "tab" => list.sel = (list.sel + 1).min(last),
+            "k" | "up" => list.sel = list.sel.saturating_sub(1),
+            "g" | "home" => list.sel = 0,
+            "G" | "end" => list.sel = last,
+            "n" => self.open_row(0),
+            "enter" | "l" | "space" => {
+                let row = list.sel;
+                self.open_row(row);
+            }
+            _ => {}
         }
     }
 
@@ -5259,6 +5512,194 @@ impl Pad {
         col.into_any_element()
     }
 
+    fn render_notebooks_button(&self) -> AnyElement {
+        let m = self.measured.clone();
+        let line = || div().w(px(14.0)).h(px(1.6)).rounded(px(1.0)).bg(rgb(p().muted));
+        div()
+            .id("notebooks-button")
+            .absolute()
+            .left(px(14.0))
+            .top(px(12.0))
+            .w(px(34.0))
+            .h(px(34.0))
+            .rounded(px(10.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(3.5))
+            .cursor_pointer()
+            .when(self.notebooks.is_some(), |d| d.bg(rgb(p().sunken)))
+            .hover(|s| s.bg(rgb(p().sunken)))
+            .child(line())
+            .child(line())
+            .child(line())
+            // A tap (pen, finger or mouse) lands here through the hit list.
+            .child(probe(move |b| m.borrow_mut().hits.push((screen_rect(b), Action::Notebooks))))
+            .into_any_element()
+    }
+
+    /// The notebooks, on the left: a new one, the open one, and the ones put away.
+    fn render_notebooks(&self, h: f32, cx: &mut Context<Self>) -> AnyElement {
+        let Some(list) = self.notebooks.as_ref() else { return div().into_any_element() };
+        let mut rows: Vec<(usize, String, String, Option<&'static str>)> = vec![
+            (0, "New notebook".into(), "start fresh, with a new conversation".into(), None),
+            (
+                1,
+                notebook::title_of(&self.nb.blocks),
+                format!("{} message(s)", notebook::messages_in(&self.nb.blocks)),
+                Some("open"),
+            ),
+        ];
+        for (i, e) in list.entries.iter().enumerate() {
+            rows.push((i + 2, e.title.clone(), format!("{} message(s) · {}", e.messages, ago(e.modified)), None));
+        }
+        const ROW_H: f32 = 58.0;
+        let fits = (((h - 120.0) / ROW_H).floor() as usize).max(3);
+        let start = list.sel.saturating_sub(fits / 2).min(rows.len().saturating_sub(fits));
+        let mut items = div().flex().flex_col().gap(px(2.0)).px(px(8.0));
+        // A small target inside a row, answering through the hit list (pen, finger and mouse alike).
+        let button = |label: &'static str, action: Action, strong: bool| {
+            let m = self.measured.clone();
+            div()
+                .relative()
+                .flex_none()
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(7.0))
+                .text_size(px(12.0))
+                .when(strong, |d| d.bg(rgb(p().terra)).text_color(rgb(p().paper)))
+                .when(!strong, |d| d.border_1().border_color(rgb(p().rule_strong)).text_color(rgb(p().ink2)))
+                .child(label)
+                .child(probe(move |b| m.borrow_mut().hits.push((screen_rect(b), action))))
+        };
+        for (row, title, sub, tag) in rows.into_iter().skip(start).take(fits) {
+            let picked = row == list.sel;
+            let asking = list.confirm == Some(row);
+            let m = self.measured.clone();
+            let close = (row >= 1 && !asking).then(|| {
+                let m = self.measured.clone();
+                div()
+                    .relative()
+                    .flex_none()
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .rounded(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(15.0))
+                    .text_color(rgb(if picked { p().muted } else { p().faint }))
+                    .child("×")
+                    .child(probe(move |b| m.borrow_mut().hits.push((screen_rect(b), Action::DeleteNotebook(row)))))
+            });
+            let sub_el = if asking {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().text_size(px(12.0)).text_color(rgb(p().terra)).child("Delete this notebook?"))
+                    .child(button("Delete  y", Action::ConfirmDelete(true), true))
+                    .child(button("Keep  n", Action::ConfirmDelete(false), false))
+                    .into_any_element()
+            } else {
+                div().truncate().text_size(px(11.5)).text_color(rgb(p().muted)).child(sub).into_any_element()
+            };
+            items = items.child(
+                div()
+                    .relative()
+                    .h(px(ROW_H - 2.0))
+                    .px(px(12.0))
+                    .rounded(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .when(picked, |d| d.bg(rgb(p().sunken)))
+                    .child(div().flex_none().w(px(3.0)).h(px(22.0)).rounded(px(1.5)).when(picked, |d| d.bg(rgb(p().accent))))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(14.0))
+                                    .text_color(rgb(if row == 0 { p().terra } else { p().ink }))
+                                    .child(if row == 0 { format!("+  {title}") } else { title }),
+                            )
+                            .child(sub_el),
+                    )
+                    .when(asking, |d| d.bg(tint(p().terra, 0x14)))
+                    .when_some(tag.filter(|_| !asking), |d, t| d.child(div().flex_none().text_size(px(10.5)).font_family(mono()).text_color(rgb(p().faint)).child(t)))
+                    .children(close)
+                    .child(probe(move |b| m.borrow_mut().hits.push((screen_rect(b), Action::OpenNotebook(row))))),
+            );
+        }
+        let card = div()
+            .absolute()
+            .left(px(10.0))
+            .top(px(10.0))
+            .w(px(NOTEBOOKS_W))
+            .h(px(h - 20.0))
+            .rounded(px(16.0))
+            .bg(rgb(p().tray))
+            .border_1()
+            .border_color(rgb(p().card_border))
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(SIDE_HEAD))
+                    .flex_none()
+                    .pl(px(56.0))
+                    .flex()
+                    .items_center()
+                    .font_family(mono())
+                    .text_size(px(10.5))
+                    .text_color(rgb(p().muted))
+                    .child("NOTEBOOKS"),
+            )
+            .child(div().flex_1().min_h_0().pt(px(4.0)).child(items))
+            .child(
+                div()
+                    .h(px(STATUS_H))
+                    .flex_none()
+                    .px(px(16.0))
+                    .flex()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(rgb(p().rule))
+                    .font_family(mono())
+                    .text_size(px(11.0))
+                    .text_color(rgb(p().faint))
+                    .child(if list.confirm.is_some() { "y delete · n keep" } else { "j/k move · ⏎ open · n new · x delete · esc close" }),
+            );
+        // A click outside the list closes it; inside, rows answer through the hit list.
+        div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    if f32::from(ev.position.x) > NOTEBOOKS_W + 10.0 && this.hit(f32::from(ev.position.x), f32::from(ev.position.y)).is_none() {
+                        this.notebooks = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(card)
+            .child(self.render_notebooks_button())
+            .into_any_element()
+    }
+
     /// The code editor: gutter, highlighted lines, selection, cursor, the agent's edit flashes, and ink.
     fn render_code(&self, doc: &code::Doc, g: CodeGeom, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let e = &doc.editor;
@@ -6422,6 +6863,12 @@ impl Render for Pad {
                             .child(text.clone()),
                     ),
             );
+        }
+
+        // ---- the notebooks: a button at the top left, and the list when open
+        root = root.child(self.render_notebooks_button());
+        if self.notebooks.is_some() {
+            root = root.child(self.render_notebooks(h, cx));
         }
 
         // ---- the `:config` menu

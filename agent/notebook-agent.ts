@@ -578,14 +578,16 @@ async function main(): Promise<void> {
 			models: choices.map((m: any) => ({ id: `${m.provider}/${m.id}`, name: m.name ?? m.id })),
 		});
 
-	const stream = await watchEvents(harness, root.id, context);
+	// The conversation of the notebook on screen: each notebook has its own (the app says which with "open").
+	let conv = root;
+	let stream = await watchEvents(harness, conv.id, context);
 	let busy = false;
 	// The assistant message being written, as text per content block.
 	let blocks: string[] | undefined;
 	const textOf = (content: unknown): string[] =>
 		Array.isArray(content) ? content.map((b: any) => (b?.type === "text" ? String(b.text ?? "") : "")) : [];
 	const partial = () => emit({ type: "partial", text: (blocks ?? []).join("") });
-	stream.start(async (events) => {
+	const onEvents = async (events: any[]) => {
 		for (const event of events) {
 			if (process.env.SKETCHPAD_DEBUG) process.stderr.write(`${JSON.stringify(event).slice(0, 300)}\n`);
 			switch (event.type) {
@@ -641,7 +643,25 @@ async function main(): Promise<void> {
 					break;
 			}
 		}
-	});
+	};
+	stream.start(onEvents);
+	const agentConfig = () => ({ model, thinkingLevel: (defaults.thinkingLevel ?? "medium") as "medium", instructions: INSTRUCTIONS, cwd: WORKSPACE });
+	/** Show another notebook's conversation: "root" (the first notebook's), an id, or null for a new one. */
+	const open = async (id: string | null, handoff?: string) => {
+		let next = id === "root" ? root : id ? await harness.conversation(id as any, context) : undefined;
+		const fresh = !next;
+		if (!next) next = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: agentConfig() }, context);
+		// An old notebook from before conversations were kept apart: it starts from its transcript.
+		if (fresh && handoff) await next.reset(handoff, context);
+		await stream.stop?.();
+		conv = next;
+		await conv.configure({ instructions: INSTRUCTIONS, model }, context);
+		blocks = undefined;
+		if (busy) emit({ type: "busy", busy: (busy = false) });
+		stream = await watchEvents(harness, conv.id, context);
+		stream.start(onEvents);
+		emit({ type: "conversation", id: conv.id === root.id ? "root" : String(conv.id) });
+	};
 	harness.resume(); // finish whatever the last process left running
 
 	ready();
@@ -699,7 +719,7 @@ async function main(): Promise<void> {
 				.slice(0, 120);
 			if (!text) return;
 			emit({ type: "described", requestId, text });
-			await root.submit({ type: "write", entry: { kind: "sketchpad.ink", data: { requestId, description: text } } }, context);
+			await conv.submit({ type: "write", entry: { kind: "sketchpad.ink", data: { requestId, description: text } } }, context);
 		} catch (error) {
 			if (process.env.SKETCHPAD_DEBUG) process.stderr.write(`describe failed: ${error}\n`);
 		}
@@ -747,7 +767,7 @@ async function main(): Promise<void> {
 				case "send": {
 					const images = (message.images ?? []).map((i: { data: string; mimeType: string }) => ({ type: "image", data: i.data, mimeType: i.mimeType }));
 					const content = images.length ? [{ type: "text", text: message.text }, ...images] : message.text;
-					const submission = await root.submit({ type: "input", content, requestId: message.requestId }, context);
+					const submission = await conv.submit({ type: "input", content, requestId: message.requestId }, context);
 					if (message.describe && images.length) void describeInk(message.requestId, images, message.typed ?? "");
 					void submission.wait(context).then((settled) => {
 						if (settled.status !== "done") { const s = settled as { reason?: string; detail?: string; error?: string }; emit({ type: "error", message: `not answered: ${s.reason ?? settled.status} ${s.detail ?? s.error ?? ""}`.trim() }); }
@@ -763,7 +783,7 @@ async function main(): Promise<void> {
 					void shouldRespond(message);
 					break;
 				case "abort":
-					await root.abort(undefined, context);
+					await conv.abort(undefined, context);
 					break;
 				case "set_model": {
 					// Takes effect from the next request; a reply being written finishes on the old model.
@@ -774,12 +794,15 @@ async function main(): Promise<void> {
 					}
 					spec = want;
 					model = parse(spec);
-					await root.configure({ model }, context);
+					await conv.configure({ model }, context);
 					ready();
 					break;
 				}
 				case "reset":
-					await root.reset(undefined, context);
+					await conv.reset(undefined, context);
+					break;
+				case "open":
+					await open(message.conversation ?? null, message.handoff);
 					break;
 			}
 		} catch (error) {

@@ -132,6 +132,108 @@ pub struct Notebook {
     pub code_files: Vec<crate::code::Saved>,
     #[serde(default)]
     pub skills: Option<SkillMap>,
+    /// The agent conversation of this notebook ("root" for the first one), once the agent has made it.
+    #[serde(default)]
+    pub conversation: Option<String>,
+    /// The file it is kept in among the notebooks (notebook-<time>.json) while another one is open.
+    #[serde(default)]
+    pub file: Option<String>,
+}
+
+/// A notebook in the list: its file, title, how many messages, when last changed.
+pub struct Entry {
+    pub file: String,
+    pub title: String,
+    pub messages: usize,
+    pub modified: std::time::SystemTime,
+}
+
+/// What a notebook is about: its first message.
+pub fn title_of(blocks: &[Block]) -> String {
+    let first = blocks.iter().find_map(|b| match b {
+        Block::User { text, .. } => text.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_owned),
+        _ => None,
+    });
+    match first {
+        Some(t) if t.chars().count() > 70 => format!("{}…", t.chars().take(68).collect::<String>().trim_end()),
+        Some(t) => t,
+        None => "Untitled".to_owned(),
+    }
+}
+
+pub fn messages_in(blocks: &[Block]) -> usize {
+    blocks.iter().filter(|b| matches!(b, Block::User { .. })).count()
+}
+
+/// The notebooks put away (not the one open), newest first.
+pub fn list() -> Vec<Entry> {
+    let Ok(dir) = std::fs::read_dir(data_dir()) else { return Vec::new() };
+    let mut out: Vec<Entry> = dir
+        .flatten()
+        .filter_map(|e| {
+            let file = e.file_name().to_string_lossy().into_owned();
+            if !(file.starts_with("notebook-") && file.ends_with(".json")) {
+                return None;
+            }
+            let modified = e.metadata().and_then(|m| m.modified()).ok()?;
+            // Only what the list needs: the blocks.
+            #[derive(Deserialize)]
+            struct Head {
+                #[serde(default)]
+                blocks: Vec<Block>,
+            }
+            let head: Head = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
+            Some(Entry { file, title: title_of(&head.blocks), messages: messages_in(&head.blocks), modified })
+        })
+        .collect();
+    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out
+}
+
+/// A name for a notebook being put away.
+pub fn new_file_name() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    format!("notebook-{}.json", now / 1000)
+}
+
+/// The conversation so far as text, to seed the agent for a notebook from before each had its own.
+pub fn transcript(blocks: &[Block]) -> String {
+    let mut out = String::new();
+    for b in blocks {
+        match b {
+            Block::User { text, quote, .. } => {
+                if let Some(q) = quote {
+                    out.push_str(&format!("Human (commenting on: {}):\n", q.lines().next().unwrap_or("")));
+                } else {
+                    out.push_str("Human:\n");
+                }
+                out.push_str(text.trim());
+                out.push_str("\n\n");
+            }
+            Block::Agent { parts, .. } => {
+                let text: Vec<&str> = parts.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None }).collect();
+                if !text.is_empty() {
+                    out.push_str("You:\n");
+                    out.push_str(text.join("\n").trim());
+                    out.push_str("\n\n");
+                }
+            }
+            _ => {}
+        }
+    }
+    // Keep the latest part if it is long.
+    let max = 24_000;
+    if out.len() > max {
+        let mut cut = out.len() - max;
+        while !out.is_char_boundary(cut) {
+            cut += 1;
+        }
+        out = format!("[earlier part left out]\n{}", &out[cut..]);
+    }
+    format!(
+        "You are continuing a notebook from before each notebook kept its own conversation. Its conversation so far, as \
+         text (drawings and tool results are not included):\n\n{out}Continue from here when the human writes next."
+    )
 }
 
 pub fn data_dir() -> PathBuf {

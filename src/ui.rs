@@ -94,6 +94,14 @@ pub enum Action {
     Deny,
     /// Scroll to a block (checkpoint rail).
     Jump(usize),
+    /// Open / close the list of notebooks.
+    Notebooks,
+    /// A row of that list: 0 is "new notebook", 1 the open one, then the others.
+    OpenNotebook(usize),
+    /// The × on a row: ask whether to delete that notebook.
+    DeleteNotebook(usize),
+    /// The answer: delete it, or keep it.
+    ConfirmDelete(bool),
 }
 
 enum Slot {

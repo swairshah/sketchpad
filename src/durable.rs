@@ -36,6 +36,8 @@ pub enum ToAgent {
     Reset,
     /// Switch the conversation's model ("provider/id"), from the next request on.
     SetModel(String),
+    /// Show this notebook's conversation: "root", an id, or None for a new one (seeded with `handoff`, if any).
+    Open { conversation: Option<String>, handoff: Option<String> },
 }
 
 #[derive(Debug)]
@@ -74,6 +76,8 @@ pub enum FromAgent {
     },
     Error(String),
     Exited(String),
+    /// The conversation now on screen (after `Open`).
+    Conversation(String),
 }
 
 fn script() -> PathBuf {
@@ -155,6 +159,7 @@ pub fn spawn(requests: Receiver<ToAgent>, events: Sender<FromAgent>) {
                         text: s("text"),
                     },
                     Some("error") => FromAgent::Error(s("message")),
+                    Some("conversation") => FromAgent::Conversation(s("id")),
                     _ => continue,
                 };
                 if reader_events.send(event).is_err() {
@@ -196,6 +201,7 @@ pub fn spawn(requests: Receiver<ToAgent>, events: Sender<FromAgent>) {
                 ToAgent::Abort => json!({"type": "abort"}),
                 ToAgent::Reset => json!({"type": "reset"}),
                 ToAgent::SetModel(model) => json!({"type": "set_model", "model": model}),
+                ToAgent::Open { conversation, handoff } => json!({"type": "open", "conversation": conversation, "handoff": handoff}),
             };
             if writeln!(stdin, "{message}").and_then(|_| stdin.flush()).is_err() {
                 break;
