@@ -319,7 +319,13 @@ pub struct Pad {
     config: Option<ConfigMenu>,
     /// Every font family on the machine (filled the first time a picker opens).
     font_names: Rc<Vec<SharedString>>,
+    /// The models the agent can switch to, as ("provider/id", display name).
+    models: Vec<(SharedString, SharedString)>,
+
 }
+
+/// The agent's model when none was picked (keep in step with agent/notebook-agent.ts).
+const DEFAULT_MODEL: &str = "anthropic/claude-opus-5-5";
 
 /// The rows of the `:config` menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,24 +333,33 @@ enum ConfigRow {
     Theme,
     Font(theme::Role),
     Size,
+    Model,
 }
 
-const CONFIG_ROWS: [ConfigRow; 5] = [
+const CONFIG_ROWS: [ConfigRow; 6] = [
     ConfigRow::Theme,
     ConfigRow::Font(theme::Role::Headings),
     ConfigRow::Font(theme::Role::Text),
     ConfigRow::Font(theme::Role::Code),
     ConfigRow::Size,
+    ConfigRow::Model,
 ];
 
 struct ConfigMenu {
     row: usize,
-    picker: Option<FontPicker>,
+    picker: Option<Picker>,
 }
 
-/// Choosing a family for one role: type to filter, the page previews as you move.
-struct FontPicker {
-    role: theme::Role,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickKind {
+    Font(theme::Role),
+    Model,
+}
+
+/// Choosing from a long list (a family for one role, or the agent's model): type to filter. Fonts preview on the
+/// page as you move.
+struct Picker {
+    kind: PickKind,
     query: String,
     sel: usize,
     /// The family before the picker opened, put back on Esc.
@@ -523,6 +538,7 @@ impl Pad {
             launched_by_cli,
             config: None,
             font_names: Rc::new(Vec::new()),
+            models: Vec::new(),
         };
         // A run cut off by a crash is resumed by the agent and streams again.
         if let Some(parts) = pad.nb.open_agent() {
@@ -1272,8 +1288,9 @@ impl Pad {
 
     fn on_agent(&mut self, event: FromAgent) {
         match event {
-            FromAgent::Ready(model) => {
+            FromAgent::Ready { model, models } => {
                 self.model = Some(model);
+                self.models = models.into_iter().map(|(id, name)| (id.into(), name.into())).collect();
                 self.agent_down = None;
             }
             FromAgent::Busy(busy) => {
@@ -2550,6 +2567,37 @@ impl Pad {
         theme::set_family(role, name);
     }
 
+    /// Switch the agent to another model (from its next reply) and remember it for the next launch.
+    fn set_model(&mut self, id: &str) {
+        if self.model.as_deref() == Some(id) {
+            return;
+        }
+        save_setting("model", json!(id));
+        let _ = self.agent.send(ToAgent::SetModel(id.to_owned()));
+        self.toast(format!("Model: {}", self.model_name(id)));
+    }
+
+    fn model_name(&self, id: &str) -> SharedString {
+        self.models.iter().find(|(m, _)| m == id).map_or_else(|| SharedString::from(id.to_owned()), |(_, n)| n.clone())
+    }
+
+    /// Step the model row through the models on offer (h / l).
+    fn cycle_model(&mut self, forward: bool) {
+        let n = self.models.len();
+        if n == 0 {
+            return self.toast("No models yet: the agent hasn't started".to_owned());
+        }
+        let here = self.models.iter().position(|(m, _)| Some(m.as_ref()) == self.model.as_deref());
+        let next = match (here, forward) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        };
+        let id = self.models[next].0.clone();
+        self.set_model(&id);
+    }
+
     fn load_font_names(&mut self, window: &mut Window) {
         if !self.font_names.is_empty() {
             return;
@@ -2565,22 +2613,25 @@ impl Pad {
         self.font_names = Rc::new(names.into_iter().map(SharedString::from).collect());
     }
 
-    /// The families a picker shows, best matches of its query first.
-    fn picker_matches(&self, query: &str) -> Vec<SharedString> {
-        let q = query.trim().to_lowercase();
+    /// What a picker shows, as (value, label), best matches of its query first.
+    fn picker_matches(&self, picker: &Picker) -> Vec<(SharedString, SharedString)> {
+        let all: Vec<(SharedString, SharedString)> = match picker.kind {
+            PickKind::Font(_) => self.font_names.iter().map(|n| (n.clone(), n.clone())).collect(),
+            PickKind::Model => self.models.clone(),
+        };
+        let q = picker.query.trim().to_lowercase();
         if q.is_empty() {
-            return self.font_names.to_vec();
+            return all;
         }
-        let mut hits: Vec<(bool, SharedString)> = self
-            .font_names
-            .iter()
-            .filter_map(|n| {
-                let l = n.to_lowercase();
-                l.contains(&q).then(|| (!l.starts_with(&q), n.clone()))
+        let mut hits: Vec<(bool, (SharedString, SharedString))> = all
+            .into_iter()
+            .filter_map(|(value, label)| {
+                let (v, l) = (value.to_lowercase(), label.to_lowercase());
+                (v.contains(&q) || l.contains(&q)).then(|| (!(l.starts_with(&q) || v.starts_with(&q)), (value, label)))
             })
             .collect();
         hits.sort_by_key(|(later, _)| *later);
-        hits.into_iter().map(|(_, n)| n).collect()
+        hits.into_iter().map(|(_, hit)| hit).collect()
     }
 
     /// Step a font row through every family on the machine (h / l).
@@ -2601,12 +2652,25 @@ impl Pad {
         self.set_font(role, name);
     }
 
-    fn open_picker(&mut self, role: theme::Role, window: &mut Window) {
-        self.load_font_names(window);
-        let before = theme::family(role);
-        let sel = self.font_names.iter().position(|f| *f == before).unwrap_or(0);
+    fn open_picker(&mut self, kind: PickKind, window: &mut Window) {
+        let (before, sel) = match kind {
+            PickKind::Font(role) => {
+                self.load_font_names(window);
+                let before = theme::family(role);
+                let sel = self.font_names.iter().position(|f| *f == before).unwrap_or(0);
+                (before, sel)
+            }
+            PickKind::Model => {
+                if self.models.is_empty() {
+                    return self.toast("No models yet: the agent hasn't started".to_owned());
+                }
+                let before = SharedString::from(self.model.clone().unwrap_or_default());
+                let sel = self.models.iter().position(|(m, _)| *m == before).unwrap_or(0);
+                (before, sel)
+            }
+        };
         if let Some(c) = &mut self.config {
-            c.picker = Some(FontPicker { role, query: String::new(), sel, before });
+            c.picker = Some(Picker { kind, query: String::new(), sel, before });
         }
     }
 
@@ -2614,8 +2678,10 @@ impl Pad {
     fn config_change(&mut self, row: ConfigRow, dir: i32, window: &mut Window) {
         match row {
             ConfigRow::Theme => self.set_dark(!theme::dark()),
-            ConfigRow::Font(role) if dir == 0 => self.open_picker(role, window),
+            ConfigRow::Font(role) if dir == 0 => self.open_picker(PickKind::Font(role), window),
             ConfigRow::Font(role) => self.cycle_font(role, dir > 0, window),
+            ConfigRow::Model if dir == 0 => self.open_picker(PickKind::Model, window),
+            ConfigRow::Model => self.cycle_model(dir > 0),
             ConfigRow::Size => {
                 let to = match dir {
                     0 => 1.0,
@@ -2633,32 +2699,44 @@ impl Pad {
             ConfigRow::Theme => self.set_dark(false),
             ConfigRow::Font(role) => self.set_font(role, SharedString::new_static(role.default_family())),
             ConfigRow::Size => self.set_text_scale(1.0),
+            ConfigRow::Model => self.set_model(DEFAULT_MODEL),
         }
     }
 
-    /// Keep the picked family; or, with `keep` false, put the old one back.
+    /// The value under the picker's cursor.
+    fn picker_selected(&self) -> Option<SharedString> {
+        let picker = self.config.as_ref()?.picker.as_ref()?;
+        let matches = self.picker_matches(picker);
+        matches.get(picker.sel.min(matches.len().saturating_sub(1))).map(|(value, _)| value.clone())
+    }
+
+    /// Keep the picked value; or, with `keep` false, put the old one back.
     fn close_picker(&mut self, keep: bool) {
+        let selected = self.picker_selected();
         let Some(picker) = self.config.as_mut().and_then(|c| c.picker.take()) else { return };
-        if keep {
-            self.set_font(picker.role, theme::family(picker.role));
-        } else {
-            theme::set_family(picker.role, picker.before);
+        match (picker.kind, keep) {
+            (PickKind::Font(role), true) => self.set_font(role, theme::family(role)),
+            (PickKind::Font(role), false) => theme::set_family(role, picker.before),
+            (PickKind::Model, true) => {
+                if let Some(id) = selected {
+                    self.set_model(&id);
+                }
+            }
+            (PickKind::Model, false) => {}
         }
     }
 
-    /// Preview the family under the picker's cursor.
+    /// Preview the family under the picker's cursor (fonts only: a model can't be previewed).
     fn picker_preview(&mut self) {
-        let Some(picker) = self.config.as_ref().and_then(|c| c.picker.as_ref()) else { return };
-        let matches = self.picker_matches(&picker.query);
-        if let Some(name) = matches.get(picker.sel.min(matches.len().saturating_sub(1))) {
-            theme::set_family(picker.role, name.clone());
+        let Some(PickKind::Font(role)) = self.config.as_ref().and_then(|c| c.picker.as_ref()).map(|p| p.kind) else { return };
+        if let Some(name) = self.picker_selected() {
+            theme::set_family(role, name);
         }
     }
 
     fn config_key(&mut self, key: &vim::Key, window: &mut Window) {
         let Some(c) = &self.config else { return };
-        if let Some(query) = c.picker.as_ref().map(|p| p.query.clone()) {
-            let last = self.picker_matches(&query).len().saturating_sub(1);
+        if let Some(last) = c.picker.as_ref().map(|p| self.picker_matches(p).len().saturating_sub(1)) {
             let Some(picker) = self.config.as_mut().and_then(|c| c.picker.as_mut()) else { return };
             match key.key.as_str() {
                 "escape" => return self.close_picker(false),
@@ -4191,7 +4269,7 @@ impl Pad {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         if let Some(picker) = &config.picker {
-            let matches = self.picker_matches(&picker.query);
+            let matches = self.picker_matches(picker);
             let sel = picker.sel.min(matches.len().saturating_sub(1));
             const SHOWN: usize = 9;
             let start = sel.saturating_sub(SHOWN / 2).min(matches.len().saturating_sub(SHOWN));
@@ -4201,7 +4279,10 @@ impl Pad {
                 div().child(format!("{}▏", picker.query))
             };
             card = card
-                .child(heading(format!("{} FONT", picker.role.label().to_uppercase())))
+                .child(heading(match picker.kind {
+                    PickKind::Font(role) => format!("{} FONT", role.label().to_uppercase()),
+                    PickKind::Model => "MODEL".into(),
+                }))
                 .child(
                     div()
                         .flex()
@@ -4224,9 +4305,22 @@ impl Pad {
                         ),
                 );
             let mut list = div().flex().flex_col().gap(px(2.0)).min_h(px(SHOWN as f32 * 34.0));
-            for (i, name) in matches.iter().enumerate().skip(start).take(SHOWN) {
+            for (i, (value, label)) in matches.iter().enumerate().skip(start).take(SHOWN) {
                 let picked = i == sel;
-                let is_default = name.as_ref() == picker.role.default_family();
+                let (is_default, is_current) = match picker.kind {
+                    PickKind::Font(role) => (value.as_ref() == role.default_family(), false),
+                    PickKind::Model => (value.as_ref() == DEFAULT_MODEL, *value == picker.before),
+                };
+                let name = match picker.kind {
+                    PickKind::Font(_) => div().font_family(value.clone()).text_size(px(16.0)).child(label.clone()),
+                    PickKind::Model => div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(8.0))
+                        .min_w_0()
+                        .child(div().flex_none().text_size(px(15.0)).child(label.clone()))
+                        .child(div().truncate().font_family(mono()).text_size(px(11.0)).text_color(rgb(p().faint)).child(value.clone())),
+                };
                 list = list.child(
                     div()
                         .flex()
@@ -4236,9 +4330,10 @@ impl Pad {
                         .rounded(px(8.0))
                         .when(picked, |d| d.bg(rgb(p().sunken)))
                         .child(div().w(px(3.0)).h(px(16.0)).mr(px(10.0)).rounded(px(1.5)).when(picked, |d| d.bg(rgb(p().accent))))
-                        .child(div().font_family(name.clone()).text_size(px(16.0)).child(name.clone()))
+                        .child(name)
                         .child(div().flex_1())
-                        .when(is_default, |d| d.child(hint("default")))
+                        .when(is_current, |d| d.child(hint("current")))
+                        .when(is_default && !is_current, |d| d.child(hint("default")))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -4254,22 +4349,35 @@ impl Pad {
                 );
             }
             if matches.is_empty() {
-                list = list.child(div().px(px(12.0)).py(px(8.0)).text_color(rgb(p().muted)).child("No family matches"));
+                let none = if matches!(picker.kind, PickKind::Model) { "No model matches" } else { "No family matches" };
+                list = list.child(div().px(px(12.0)).py(px(8.0)).text_color(rgb(p().muted)).child(none));
             }
-            let sample = matches.get(sel).cloned().unwrap_or_else(|| theme::family(picker.role));
-            card = card
-                .child(list)
-                .child(div().h(px(1.0)).bg(rgb(p().rule)))
-                .child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .font_family(sample)
-                        .text_size(px(18.0))
-                        .text_color(rgb(p().ink2))
-                        .child("Sphinx of black quartz, judge my vow. 0123"),
-                )
-                .child(hint("type to filter · ↑↓ move · ⏎ keep · esc back"));
+            card = card.child(list).child(div().h(px(1.0)).bg(rgb(p().rule)));
+            match picker.kind {
+                PickKind::Font(role) => {
+                    let sample = matches.get(sel).map(|(v, _)| v.clone()).unwrap_or_else(|| theme::family(role));
+                    card = card.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .font_family(sample)
+                            .text_size(px(18.0))
+                            .text_color(rgb(p().ink2))
+                            .child("Sphinx of black quartz, judge my vow. 0123"),
+                    );
+                }
+                PickKind::Model => {
+                    card = card.child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .text_size(px(13.0))
+                            .text_color(rgb(p().muted))
+                            .child("Applies from the agent's next reply; the conversation carries over."),
+                    );
+                }
+            }
+            card = card.child(hint("type to filter · ↑↓ move · ⏎ keep · esc back"));
         } else {
             card = card.child(heading("SETTINGS".into()));
             for (i, row) in CONFIG_ROWS.iter().copied().enumerate() {
@@ -4278,6 +4386,7 @@ impl Pad {
                     ConfigRow::Theme => ("Theme", None),
                     ConfigRow::Font(role) => (role.label(), Some(role.covers())),
                     ConfigRow::Size => ("Text size", None),
+                    ConfigRow::Model => ("Model", Some("the agent's replies")),
                 };
                 let chevron = |text: &'static str, dir: i32| {
                     div()
@@ -4350,6 +4459,17 @@ impl Pad {
                         .child(format!("{:.0}%", self.text_scale * 100.0))
                         .child(chevron("›", 1))
                         .into_any_element(),
+                    ConfigRow::Model => div()
+                        .flex()
+                        .items_center()
+                        .text_size(px(14.0))
+                        .child(chevron("‹", -1))
+                        .child(match &self.model {
+                            Some(id) => self.model_name(id),
+                            None => "starting…".into(),
+                        })
+                        .child(chevron("›", 1))
+                        .into_any_element(),
                 };
                 card = card.child(
                     div()
@@ -4376,7 +4496,7 @@ impl Pad {
                                 if let Some(c) = &mut this.config {
                                     c.row = i;
                                 }
-                                if matches!(row, ConfigRow::Font(_)) {
+                                if matches!(row, ConfigRow::Font(_) | ConfigRow::Model) {
                                     this.config_change(row, 0, window);
                                 }
                                 cx.notify();
@@ -4384,7 +4504,7 @@ impl Pad {
                         ),
                 );
             }
-            card = card.child(div().pt(px(4.0)).child(hint("j/k move · h/l change · ⏎ pick font · r reset · esc close")));
+            card = card.child(div().pt(px(4.0)).child(hint("j/k move · h/l change · ⏎ pick from list · r reset · esc close")));
         }
 
         div()
@@ -4410,7 +4530,7 @@ impl Pad {
             .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
                 cx.stop_propagation();
                 let dy = f32::from(e.delta.pixel_delta(px(34.0)).y);
-                let count = this.config.as_ref().and_then(|c| c.picker.as_ref()).map(|p| this.picker_matches(&p.query).len());
+                let count = this.config.as_ref().and_then(|c| c.picker.as_ref()).map(|p| this.picker_matches(p).len());
                 if let (Some(count), Some(p)) = (count, this.config.as_mut().and_then(|c| c.picker.as_mut())) {
                     let steps = (dy.abs() / 34.0).round().max(1.0) as usize;
                     p.sel = if dy < 0.0 { (p.sel + steps).min(count.saturating_sub(1)) } else { p.sel.saturating_sub(steps) };

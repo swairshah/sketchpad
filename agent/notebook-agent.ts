@@ -434,14 +434,33 @@ async function main(): Promise<void> {
 		context,
 	);
 	const defaults = piDefaults();
-	const model = process.env.SKETCHPAD_MODEL
-		? { provider: process.env.SKETCHPAD_MODEL.split("/")[0]!, modelId: process.env.SKETCHPAD_MODEL.split("/").slice(1).join("/") }
-		: { provider: "anthropic", modelId: "claude-opus-5-5" };
+	// The models the human can pick in :config: those we have credentials for that can see images (the notebook
+	// sends its ink as images).
+	const choices = (await models.getAvailable().catch(() => [] as any[])).filter((m: any) => m.input?.includes("image"));
+	const available = (spec: string) => choices.find((m: any) => `${m.provider}/${m.id}` === spec);
+	const parse = (spec: string) => ({ provider: spec.split("/")[0]!, modelId: spec.split("/").slice(1).join("/") });
+	// SKETCHPAD_MODEL wins for this launch; otherwise the pick saved in :config; otherwise the default.
+	const DEFAULT_MODEL = "anthropic/claude-opus-5-5";
+	const saved = (() => {
+		try {
+			return String(JSON.parse(readFileSync(join(DATA, "settings.json"), "utf8")).model ?? "");
+		} catch {
+			return "";
+		}
+	})();
+	let spec = process.env.SKETCHPAD_MODEL || (saved && available(saved) ? saved : DEFAULT_MODEL);
+	let model = parse(spec);
 	const root = await harness.root(context, {
 		agent: { model, thinkingLevel: (defaults.thinkingLevel ?? "medium") as "medium", instructions: INSTRUCTIONS, cwd: WORKSPACE },
 	});
-	// Keep the instructions current for a notebook made by an older version.
-	await root.configure({ instructions: INSTRUCTIONS }, context);
+	// Keep the instructions and model current for a notebook made earlier (the conversation stores its own).
+	await root.configure({ instructions: INSTRUCTIONS, model }, context);
+	const ready = () =>
+		emit({
+			type: "ready",
+			model: spec,
+			models: choices.map((m: any) => ({ id: `${m.provider}/${m.id}`, name: m.name ?? m.id })),
+		});
 
 	const stream = await watchEvents(harness, root.id, context);
 	let busy = false;
@@ -509,7 +528,7 @@ async function main(): Promise<void> {
 	});
 	harness.resume(); // finish whatever the last process left running
 
-	emit({ type: "ready", model: `${model.provider}/${model.modelId}` });
+	ready();
 
 	// Jev 1.14 (an image classifier) decides when a pause in handwriting deserves an answer.
 	const runtime = models as any;
@@ -630,6 +649,19 @@ async function main(): Promise<void> {
 				case "abort":
 					await root.abort(undefined, context);
 					break;
+				case "set_model": {
+					// Takes effect from the next request; a reply being written finishes on the old model.
+					const want = String(message.model ?? "");
+					if (!available(want)) {
+						emit({ type: "error", message: `model not available: ${want}` });
+						break;
+					}
+					spec = want;
+					model = parse(spec);
+					await root.configure({ model }, context);
+					ready();
+					break;
+				}
 				case "reset":
 					await root.reset(undefined, context);
 					break;

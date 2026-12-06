@@ -34,11 +34,17 @@ pub enum ToAgent {
     },
     Abort,
     Reset,
+    /// Switch the conversation's model ("provider/id"), from the next request on.
+    SetModel(String),
 }
 
 #[derive(Debug)]
 pub enum FromAgent {
-    Ready(String),
+    /// The model in use, and the models the human can pick from as ("provider/id", display name).
+    Ready {
+        model: String,
+        models: Vec<(String, String)>,
+    },
     Busy(bool),
     /// The assistant message being written, so far.
     Partial(String),
@@ -111,7 +117,18 @@ pub fn spawn(requests: Receiver<ToAgent>, events: Sender<FromAgent>) {
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                 let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
                 let event = match v.get("type").and_then(Value::as_str) {
-                    Some("ready") => FromAgent::Ready(s("model")),
+                    Some("ready") => FromAgent::Ready {
+                        model: s("model"),
+                        models: v
+                            .get("models")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|m| Some((m.get("id")?.as_str()?.to_owned(), m.get("name")?.as_str()?.to_owned())))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    },
                     Some("busy") => FromAgent::Busy(v.get("busy").and_then(Value::as_bool).unwrap_or(false)),
                     Some("partial") => FromAgent::Partial(s("text")),
                     Some("final") => FromAgent::Final(s("text")),
@@ -178,6 +195,7 @@ pub fn spawn(requests: Receiver<ToAgent>, events: Sender<FromAgent>) {
                 }),
                 ToAgent::Abort => json!({"type": "abort"}),
                 ToAgent::Reset => json!({"type": "reset"}),
+                ToAgent::SetModel(model) => json!({"type": "set_model", "model": model}),
             };
             if writeln!(stdin, "{message}").and_then(|_| stdin.flush()).is_err() {
                 break;
