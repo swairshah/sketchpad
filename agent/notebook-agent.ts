@@ -17,7 +17,7 @@
 //                  {"type":"verdict","requestId":"…","probability":0.8}    Jev's answer (or "error")
 //                  {"type":"error","message":"…"}
 import { execFile } from "node:child_process";
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -321,6 +321,61 @@ const browserCloseTool = defineTool({
 	},
 });
 
+// ---------------------------------------------------------------------------------------------- skills
+//
+// agent/skills/<name>/SKILL.md, in the common Agent Skills format (frontmatter with name and description). Only the
+// descriptions go in the system prompt; the model loads a skill's body with the `skill` tool when it applies. An
+// optional NOTEBOOK.md beside it adapts a third-party skill to the notebook without editing the original: its body
+// is appended, and a description in its frontmatter replaces the original's.
+
+type Skill = { name: string; description: string; body: string };
+
+function frontmatter(text: string): { meta: Record<string, string>; body: string } {
+	const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+	if (!m) return { meta: {}, body: text };
+	const meta: Record<string, string> = {};
+	for (const line of m[1]!.split("\n")) {
+		const kv = line.match(/^([A-Za-z_][\w-]*)\s*:\s*(.*?)\s*$/);
+		if (kv) meta[kv[1]!] = kv[2]!.replace(/^(["'])(.*)\1$/, "$2");
+	}
+	return { meta, body: text.slice(m[0].length) };
+}
+
+function loadSkills(dir: string): Skill[] {
+	if (!existsSync(dir)) return [];
+	const skills: Skill[] = [];
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const file = join(dir, entry.name, "SKILL.md");
+		if (!entry.isDirectory() || !existsSync(file)) continue;
+		const main = frontmatter(readFileSync(file, "utf8"));
+		const local = existsSync(join(dir, entry.name, "NOTEBOOK.md")) ? frontmatter(readFileSync(join(dir, entry.name, "NOTEBOOK.md"), "utf8")) : undefined;
+		const description = local?.meta.description ?? main.meta.description ?? "";
+		skills.push({
+			name: main.meta.name ?? entry.name,
+			description,
+			body: [main.body.trim(), local?.body.trim()].filter(Boolean).join("\n\n---\n\n"),
+		});
+	}
+	return skills.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+const SKILLS = loadSkills(join(import.meta.dirname, "skills"));
+
+const skillTool = defineTool({
+	name: "skill",
+	description: "Load a skill's full instructions by name (see the skills listed in your instructions). Follow them for the rest of that task.",
+	parameters: Type.Object({ name: Type.String() }),
+	async execute(args) {
+		const skill = SKILLS.find((s) => s.name === args.name);
+		if (!skill) throw new Error(`no skill named ${args.name}; available: ${SKILLS.map((s) => s.name).join(", ") || "none"}`);
+		return { output: [{ type: "text", text: skill.body }] };
+	},
+});
+
+const SKILL_LIST = SKILLS.length
+	? `\n\nSkills: when a request matches one of these, load it with the skill tool before replying, and follow it.\n${SKILLS.map((s) => `- ${s.name}: ${s.description}`).join("\n")}`
+	: "";
+
 const INSTRUCTIONS = `You are Claude, working with a human in an infinite notebook: a scrolling sheet of warm paper where they type (in a vim editor) and draw with a pen, and where your replies appear inline as beautifully typeset Markdown.
 
 How you answer:
@@ -330,7 +385,7 @@ How you answer:
 - You may draw on their page (sketch with anchor 'page') to answer in place: circle, underline, point, label, or correct. Erase only when correcting or asked.
 - Mark a checkpoint when something worth returning to is settled.
 - Be concise and warm. Never use emojis.
-- You also have read/write/edit/bash tools in a scratch workspace (${WORKSPACE}); use them when running code or computing something actually helps.`;
+- You also have read/write/edit/bash tools in a scratch workspace (${WORKSPACE}); use them when running code or computing something actually helps.${SKILL_LIST}`;
 
 // ---------------------------------------------------------------------------------------------- the harness
 
@@ -355,6 +410,7 @@ async function main(): Promise<void> {
 			tools: [
 				drawTool,
 				checkpointTool,
+				skillTool,
 				sidePanelTool,
 				browserSearchTool,
 				browserReadTool,
@@ -439,6 +495,7 @@ async function main(): Promise<void> {
 									args.path ??
 									args.query ??
 									args.url ??
+								args.name ??
 									(args.action ? [args.action, args.ref, args.text ?? args.value ?? args.key].filter((x) => x !== undefined).join(" ") : args.tabId ?? ""),
 							).slice(0, 120) });
 					}

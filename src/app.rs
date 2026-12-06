@@ -3933,6 +3933,7 @@ impl Pad {
                                         "browser_close" => "Closed tab".to_owned(),
                                         "write" => "Wrote".to_owned(),
                                         "edit" => "Edited".to_owned(),
+                                        "skill" => "Using skill".to_owned(),
                                         other => other.to_owned(),
                                     }))
                                     // One line, cut at the column with an ellipsis (syncpi's .tool-arg).
