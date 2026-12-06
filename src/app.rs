@@ -31,7 +31,7 @@ use crate::{
     input::InputEvent,
     ipc::{Command, Request},
     markdown::{self, Block as Md, Rich},
-    notebook::{self, Block, Checkpoint, Notebook, Part},
+    notebook::{self, Block, Checkpoint, Notebook, Part, Skill, SkillMap},
     terminal::{self, Terminal},
     ops::{self, Note, Ops},
     theme::{self, mono, sans, serif},
@@ -270,6 +270,8 @@ pub struct Pad {
     /// A pen or finger that came down on the side panel: not ink until it lifts.
     side_pen: bool,
     side_touch: bool,
+    /// The side panel is turned to the skill map rather than the code.
+    progress: bool,
     /// The notebook's scale on screen (it shrinks to fit a narrow window).
     zoom: f32,
     /// The human's text size (ctrl+= / ctrl+- / ctrl+0), a factor on `zoom`.
@@ -527,6 +529,7 @@ impl Pad {
             side: None,
             side_pen: false,
             side_touch: false,
+            progress: false,
             zoom: 1.0,
             text_scale: settings.get("text_scale").and_then(Value::as_f64).map_or(1.0, |v| v as f32),
             scale: 1.5,
@@ -615,6 +618,10 @@ impl Pad {
                 Err(e) => pad.toast(e),
             }
         }
+        if pad.nb.skills.as_ref().is_some_and(|m| m.open) {
+            pad.progress = true;
+            pad.open_side(false);
+        }
         // A run cut off by a crash is resumed by the agent and streams again.
         if let Some(parts) = pad.nb.open_agent() {
             parts.retain(|p| !matches!(p, Part::Text(t) if t.trim().is_empty()));
@@ -683,9 +690,44 @@ impl Pad {
         }
     }
 
+    /// The panel shows the skill map: there is one, and the code is not in front of it.
+    fn progress_shown(&self) -> bool {
+        self.nb.skills.is_some() && (self.progress || self.code.is_none())
+    }
+
+    fn code_shown(&self) -> bool {
+        self.code.is_some() && !self.progress_shown()
+    }
+
+    /// Turn the panel to the skill map (`:progress`).
+    fn show_progress(&mut self, focus: bool) {
+        if self.nb.skills.is_none() {
+            return self.toast("No skill map yet (ask to be taught something)");
+        }
+        self.progress = true;
+        self.open_side(focus);
+    }
+
+    /// The control in the panel's head that turns it to its other face, when it has both a file and
+    /// a skill map: where it is, what it says, and whether it leads to the skill map.
+    fn side_switch(&self) -> Option<(Rect, String, bool)> {
+        let (_, close) = self.side_layout()?;
+        let doc = self.code.as_ref()?;
+        self.nb.skills.as_ref()?;
+        let to_progress = !self.progress;
+        let label = if to_progress { "progress".to_owned() } else { doc.name() };
+        let w = label.chars().count() as f32 * 6.4 + 18.0;
+        Some((Rect::new(close.x - 6.0 - w, close.y + 2.0, w, 22.0), label, to_progress))
+    }
+
+    fn turn_side(&mut self, to_progress: bool) {
+        self.progress = to_progress;
+        self.code_reveal();
+    }
+
     /// The panel's width when fully out.
     fn side_full_width(&self) -> f32 {
-        if self.code.is_some() {
+        if self.code_shown() {
             // Code wants columns: about 90 of them at 100%.
             return (self.window_w * 0.5).clamp(420.0, 880.0).min(self.window_w * 0.62);
         }
@@ -712,6 +754,9 @@ impl Pad {
 
     /// The pen or a finger came down on the panel.
     fn side_tap(&mut self, x: f32, y: f32) {
+        if let Some((_, _, to_progress)) = self.side_switch().filter(|(r, ..)| r.contains(x, y)) {
+            return self.turn_side(to_progress);
+        }
         match self.side_layout() {
             Some((_, close)) if close.contains(x, y) => self.close_side(),
             _ => self.focus_side(true),
@@ -719,7 +764,7 @@ impl Pad {
     }
 
     fn side_key(&mut self, key: &vim::Key, cx: &mut Context<Self>) {
-        if self.code.is_some() {
+        if self.code_shown() {
             return self.code_key(key, cx);
         }
         let Some(side) = self.side.as_mut() else { return };
@@ -744,6 +789,7 @@ impl Pad {
                     cx.quit();
                 }
                 "code" => self.open_code(None, true),
+                "progress" => self.show_progress(true),
                 other => self.toast(format!("Not a side panel command: :{other}  (try :q)")),
             },
             _ => {
@@ -759,6 +805,7 @@ impl Pad {
     fn slash_command(&mut self, cmd: &str) -> bool {
         match cmd {
             "side" => self.open_side(true),
+            "progress" => self.show_progress(true),
             "code" => self.open_code(None, true),
             c if c.starts_with("code ") => self.open_code(Some(c[5..].trim()), true),
             _ => return false,
@@ -770,7 +817,7 @@ impl Pad {
 
     /// Where the code editor is in the window, while the side panel shows it.
     fn code_geom(&self) -> Option<CodeGeom> {
-        if !self.code.is_some() {
+        if !self.code_shown() {
             return None;
         }
         let doc = self.code.as_ref()?;
@@ -803,6 +850,7 @@ impl Pad {
 
     /// Open a file in the code editor (None: the one open last, or a scratch file).
     fn open_code(&mut self, path: Option<&str>, focus: bool) {
+        self.progress = false;
         let path = match path.filter(|p| !p.is_empty()) {
             Some(p) => {
                 let p = code::expand_home(p);
@@ -968,6 +1016,7 @@ impl Pad {
                 }
             }
             "q" | "q!" | "close" => self.close_side(),
+            "progress" => self.show_progress(true),
             "qa" | "qa!" => {
                 save(self);
                 self.save();
@@ -1456,7 +1505,7 @@ impl Pad {
                 }
             }
             // Undo follows the ink: on the code while the code panel has the keyboard or was inked last.
-            Action::Undo | Action::Redo if self.code.is_some() && self.side_open() && (self.side_focused() || self.last_ink_code) => {
+            Action::Undo | Action::Redo if self.code_shown() && self.side_open() && (self.side_focused() || self.last_ink_code) => {
                 if let Some(doc) = self.code.as_mut() {
                     if action == Action::Undo {
                         doc.history.undo(&mut doc.ink);
@@ -1572,7 +1621,7 @@ impl Pad {
     /// its text when it changed, and their ink on it (in lines and columns, and as a picture).
     /// Returns the context and how many ink changes on the code are news.
     fn code_context(&mut self, images: &mut Vec<Vec<u8>>) -> (String, usize) {
-        if !self.side_open() || !self.code.is_some() {
+        if !self.side_open() || !self.code_shown() {
             return (String::new(), 0);
         }
         let cell = self.code_cell;
@@ -1655,7 +1704,7 @@ impl Pad {
     fn send(&mut self, text: String, quote: Option<(String, String)>) -> bool {
         let changes = self.ink_changes();
         let human_changes = changes.added.len() + changes.erased.len();
-        let code_news = if self.side_open() { self.code.as_ref().map_or(0, |d| { let c = d.ink_changes(); c.added.len() + c.erased.len() }) } else { 0 };
+        let code_news = if self.side_open() && self.code_shown() { self.code.as_ref().map_or(0, |d| { let c = d.ink_changes(); c.added.len() + c.erased.len() }) } else { 0 };
         if text.trim().is_empty() && human_changes == 0 && code_news == 0 {
             self.toast("Write or draw something first");
             return false;
@@ -1787,7 +1836,7 @@ impl Pad {
 
     fn ask_jev(&mut self) {
         // Writing on the code: Jev looks at the code panel.
-        let on_code = self.last_ink_code && self.side_open();
+        let on_code = self.last_ink_code && self.side_open() && self.code_shown();
         let image = on_code.then(|| self.capture_side()).flatten().or_else(|| self.screen_capture()).or_else(|| {
             let view = self.view_rect();
             let layers: Vec<export::Layer> = self
@@ -1959,6 +2008,62 @@ impl Pad {
                     json!({"ok": true, "summary": "The side panel is closed."})
                 }
             }
+            "skills" => {
+                let Some(list) = payload.get("skills").and_then(Value::as_array) else {
+                    // No map given: the agent is asking what the saved one says.
+                    let show = payload.get("show").and_then(Value::as_bool).unwrap_or(false);
+                    let Some(map) = self.nb.skills.as_ref() else {
+                        return json!({"ok": true, "summary": "There is no skill map yet."});
+                    };
+                    let skills: Vec<Value> = map
+                        .skills
+                        .iter()
+                        .map(|s| json!({"name": s.name, "level": s.level, "note": s.note, "focus": s.focus}))
+                        .collect();
+                    let summary = format!("The skill map as saved: {}", json!({"topic": map.topic, "skills": skills}));
+                    if show {
+                        self.show_progress(false);
+                    }
+                    return json!({"ok": true, "summary": summary});
+                };
+                let skills: Vec<Skill> = list
+                    .iter()
+                    .filter_map(|s| {
+                        Some(Skill {
+                            name: s.get("name")?.as_str()?.trim().to_owned(),
+                            level: s.get("level").and_then(Value::as_f64).unwrap_or(0.0).round().clamp(0.0, 5.0) as u8,
+                            note: s.get("note").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
+                            focus: s.get("focus").and_then(Value::as_bool).unwrap_or(false),
+                        })
+                    })
+                    .filter(|s| !s.name.is_empty())
+                    .collect();
+                if skills.is_empty() {
+                    self.nb.skills = None;
+                    self.progress = false;
+                    return json!({"ok": true, "summary": "The skill map is cleared."});
+                }
+                let first = self.nb.skills.is_none();
+                let topic = payload
+                    .get("topic")
+                    .and_then(Value::as_str)
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| self.nb.skills.as_ref().map(|m| m.topic.clone()))
+                    .unwrap_or_default();
+                self.nb.skills = Some(SkillMap { topic, skills, open: false });
+                // A new map comes out beside the notebook (without taking the keyboard); after that it
+                // changes where it is, and the panel is not taken from the code or reopened once closed.
+                if first || payload.get("show").and_then(Value::as_bool).unwrap_or(false) {
+                    self.show_progress(false);
+                }
+                let seen = if self.side_open() && self.progress_shown() {
+                    "The human sees it in the side panel."
+                } else {
+                    "The side panel is not showing it right now (the human opens it with :progress)."
+                };
+                json!({"ok": true, "summary": format!("Skill map saved. {seen}")})
+            }
             "checkpoint" => {
                 let block = self.nb.blocks.len().saturating_sub(1);
                 self.nb.checkpoints.push(Checkpoint {
@@ -2029,6 +2134,7 @@ impl Pad {
                 if let Err(e) = self.load_code(&path) {
                     return json!({"ok": false, "error": e});
                 }
+                self.progress = false;
                 // The human may be typing: the panel opens beside them without taking the keyboard.
                 self.open_side(false);
                 let line = payload.get("line").and_then(Value::as_u64).map(|l| l as usize);
@@ -3259,6 +3365,7 @@ impl Pad {
             }
             "top" => self.scroll_target = Some(0.0),
             "side" => self.open_side(true),
+            "progress" | "skills" => self.show_progress(true),
             "code" => self.open_code(None, true),
             c if c.starts_with("code ") || c.starts_with("e ") || c.starts_with("edit ") => {
                 let path = c.split_once(' ').map_or("", |(_, p)| p.trim()).to_owned();
@@ -3267,7 +3374,7 @@ impl Pad {
             "config" | "settings" | "set" | "font" | "fonts" | "theme" => self.config = Some(ConfigMenu { row: 0, picker: None }),
             "dark" => self.set_dark(true),
             "light" => self.set_dark(false),
-            other => self.toast(format!("Not a command: :{other}  (try :w :q :new :auto :stop :inkclear :config :side :code)")),
+            other => self.toast(format!("Not a command: :{other}  (try :w :q :new :auto :stop :inkclear :config :side :code :progress)")),
         }
     }
 
@@ -3739,6 +3846,10 @@ impl Pad {
         let origins: HashSet<u64> = self.nb.ink.iter().map(|s| s.origin).collect();
         self.nb.ink_times.retain(|k, _| origins.contains(k));
         let open = self.side_open();
+        let on_progress = open && self.progress_shown();
+        if let Some(map) = self.nb.skills.as_mut() {
+            map.open = on_progress;
+        }
         self.nb.code = self.code.as_ref().map(|d| d.saved(open));
         if let Err(e) = self.nb.save(&notebook::path()) {
             self.toast(format!("Could not save: {e}"));
@@ -4919,6 +5030,7 @@ impl Pad {
         let (card, close) = self.side_layout()?;
         let focused = side.focused;
         let mono_small = |color: u32| div().font_family(mono()).text_size(px(11.0)).text_color(rgb(color));
+        let switch = self.side_switch();
         let (head, body, foot) = match (self.code.as_ref(), self.code_geom()) {
             (Some(doc), Some(g)) => {
                 let e = &doc.editor;
@@ -4932,7 +5044,7 @@ impl Pad {
                     .items_center()
                     .gap(px(8.0))
                     .min_w_0()
-                    .pr(px(40.0))
+                    .pr(px(40.0 + switch.as_ref().map_or(0.0, |(r, ..)| r.w + 6.0)))
                     .child(div().flex_none().font_family(mono()).text_size(px(12.5)).text_color(rgb(p().ink)).child(doc.name()))
                     .when(doc.dirty(), |d| d.child(div().flex_none().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(p().terra))))
                     .child(div().min_w_0().truncate().font_family(mono()).text_size(px(10.5)).text_color(rgb(p().faint)).child(dir.unwrap_or_default()))
@@ -4962,16 +5074,21 @@ impl Pad {
                     None if focused => mono_small(p().faint).child(":q close · ctrl+w notebook"),
                     None => mono_small(p().faint).child("ctrl+w focus"),
                 };
-                let head = div().font_family(mono()).text_size(px(10.5)).text_color(rgb(p().muted)).child("SIDE");
-                let body = div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.0))
-                    .text_color(rgb(p().faint))
-                    .child("Nothing here yet");
-                (head.into_any_element(), body.into_any_element(), foot.into_any_element())
+                let head = div().font_family(mono()).text_size(px(10.5)).text_color(rgb(p().muted));
+                match self.nb.skills.as_ref() {
+                    Some(map) => (head.child("PROGRESS").into_any_element(), self.render_progress(map), foot.into_any_element()),
+                    None => {
+                        let body = div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .text_color(rgb(p().faint))
+                            .child("Nothing here yet");
+                        (head.child("SIDE").into_any_element(), body.into_any_element(), foot.into_any_element())
+                    }
+                }
             }
         };
         let el = abs(card)
@@ -5046,8 +5163,100 @@ impl Pad {
                             cx.notify();
                         }),
                     ),
-            );
+            )
+            .when_some(switch, |el, (rect, label, to_progress)| {
+                el.child(
+                    abs(rect.relative_to(card))
+                        .id("side-switch")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.0))
+                        .font_family(mono())
+                        .text_size(px(10.5))
+                        .text_color(rgb(p().muted))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(p().sunken)).text_color(rgb(p().ink)))
+                        .child(label)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.turn_side(to_progress);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                )
+            });
         Some(el.into_any_element())
+    }
+
+    /// The skill map: each subskill with its level as five steps, the one in focus in terracotta,
+    /// and the tutor's note under it.
+    fn render_progress(&self, map: &SkillMap) -> AnyElement {
+        let s = self.text_scale;
+        let mut col = div()
+            .id("progress")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .px(px(20.0))
+            .pt(px(4.0))
+            .pb(px(18.0));
+        if !map.topic.is_empty() {
+            col = col.child(
+                div()
+                    .pb(px(8.0 * s))
+                    .font_family(serif())
+                    .text_size(px(21.0 * s))
+                    .line_height(px(27.0 * s))
+                    .text_color(rgb(p().ink))
+                    .child(map.topic.clone()),
+            );
+        }
+        for (i, skill) in map.skills.iter().enumerate() {
+            let lit = if skill.focus { p().terra } else { p().ink2 };
+            col = col.child(
+                div()
+                    .flex_none()
+                    .py(px(11.0 * s))
+                    .when(i > 0, |d| d.border_t_1().border_color(rgb(p().rule)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(14.5 * s))
+                                    .line_height(px(19.0 * s))
+                                    .text_color(rgb(if skill.focus { p().ink } else { p().ink2 }))
+                                    .when(skill.focus, |d| d.font_weight(FontWeight::MEDIUM))
+                                    .child(skill.name.clone()),
+                            )
+                            .child(div().flex_none().font_family(mono()).text_size(px(10.5 * s)).text_color(rgb(p().muted)).child(format!("{}/5", skill.level))),
+                    )
+                    .child(div().flex().gap(px(3.0)).mt(px(7.0 * s)).children(
+                        (0..5u8).map(|k| div().flex_1().h(px(3.0)).rounded(px(2.0)).bg(rgb(if k < skill.level { lit } else { p().rule_strong }))),
+                    ))
+                    .when(!skill.note.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .mt(px(7.0 * s))
+                                .text_size(px(12.5 * s))
+                                .line_height(px(17.0 * s))
+                                .italic()
+                                .text_color(rgb(p().muted))
+                                .child(skill.note.clone()),
+                        )
+                    }),
+            );
+        }
+        col.into_any_element()
     }
 
     /// The code editor: gutter, highlighted lines, selection, cursor, the agent's edit flashes, and ink.

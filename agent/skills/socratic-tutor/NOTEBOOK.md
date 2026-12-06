@@ -17,8 +17,12 @@ differ, these win.
   is still the last thing the human reads (call checkpoint after writing it).
 - **Diagnostic questions one per reply too.** Say in one sentence what is about to happen, then ask
   the first question. Don't list the subskills before the diagnostic; the map comes after it.
-- **Skill map.** Render it inside a fenced ` ```text ` block so the columns line up in the monospace
-  face. Bars are 10 cells of U+2588 / U+2591, e.g. `[████░░░░░░]  2/5`.
+- **Skill map.** Do not render it as ASCII. Publish it with the skill_map tool: the whole map, when
+  it is first made (after the diagnostic) and every time a level, the focus or a note changes. It
+  is shown in the side panel beside the notebook, where the human always sees it, so say in a few
+  words what changed and never draw the map in your reply. Mark the subskill you are working on
+  with focus, and keep each note to a few words on what earned the level or holds it back ("slips
+  on the sign when swapping rows"). On "show progress", call skill_map with show: true.
 - **Answers come by keyboard or by pen.** The human may handwrite an answer, write an equation, or
   draw. Read the ink carefully; grade what is actually there. If a word or symbol is illegible, ask
   about that part instead of guessing in their favour.
@@ -36,9 +40,10 @@ differ, these win.
   the target level, with the current map summarised in the summary line. On "save state", also
   mark a checkpoint titled "<topic>: saved state" after emitting the block.
 - **Never leak answers.** The human reads everything you write, including the saved-state block, the
-  map, and checkpoint summaries. None of them may contain the answer to a question
+  map and its notes, and checkpoint summaries. None of them may contain the answer to a question
   still open (or one you plan to re-test). Record the pending question, not its answer.
-- **Keep it short.** Notebook replies are read on paper: a few sentences of feedback, the map when
-  it changed, then the question.
+- **Keep it short.** Notebook replies are read on paper: a few sentences of feedback, a word on the
+  map when it changed, then the question.
 - **Losing the thread.** If this skill's text is no longer in your context during a session (e.g.
-  after compaction), load it again before your next question.
+  after compaction), load it again before your next question, and call skill_map with no skills to
+  read the map as it stands.

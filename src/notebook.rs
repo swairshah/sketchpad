@@ -79,6 +79,32 @@ pub struct Checkpoint {
     pub agent: bool,
 }
 
+/// One subskill on the tutor's skill map.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Skill {
+    pub name: String,
+    /// 0 unaware .. 5 can teach it.
+    pub level: u8,
+    /// The tutor's few words on what earned the level or holds it back.
+    #[serde(default)]
+    pub note: String,
+    /// The subskill being worked on now.
+    #[serde(default)]
+    pub focus: bool,
+}
+
+/// Where the human stands on what they are learning, as the tutor has placed them (its `skill_map`
+/// tool). Shown in the side panel.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SkillMap {
+    #[serde(default)]
+    pub topic: String,
+    pub skills: Vec<Skill>,
+    /// The side panel was showing it when the notebook was saved.
+    #[serde(default)]
+    pub open: bool,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Notebook {
     pub blocks: Vec<Block>,
@@ -104,6 +130,8 @@ pub struct Notebook {
     pub code: Option<crate::code::Saved>,
     #[serde(default)]
     pub code_files: Vec<crate::code::Saved>,
+    #[serde(default)]
+    pub skills: Option<SkillMap>,
 }
 
 pub fn data_dir() -> PathBuf {

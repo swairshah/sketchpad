@@ -152,6 +152,36 @@ const sidePanelTool = defineTool({
 	},
 });
 
+const skillMapTool = defineTool({
+	name: "skill_map",
+	description:
+		"The learner's skill map, kept in the side panel beside the notebook (each subskill with its level as a bar of five " +
+		"steps and your note under it) and saved with the notebook. Give the whole map every time: when it is first made, " +
+		"and whenever a level, the focus or a note changes. The human can always see it there, so never draw the map in " +
+		"your reply. With no skills it returns the map as saved (use that after losing context); an empty list clears it.",
+	parameters: Type.Object({
+		topic: Type.Optional(Type.String({ description: "what is being learned, a few words; kept from the last call when omitted" })),
+		skills: Type.Optional(
+			Type.Array(
+				Type.Object({
+					name: Type.String({ description: "the subskill, a few words" }),
+					level: Type.Number({ description: "0 unaware, 1 heard of it, 2 can follow along, 3 can do with help, 4 can do independently, 5 can teach it" }),
+					note: Type.Optional(
+						Type.String({ description: "a few words on what earned this level or holds it back; never the answer to an open question" }),
+					),
+					focus: Type.Optional(Type.Boolean({ description: "true on the one subskill being worked on now" })),
+				}),
+			),
+		),
+		show: Type.Optional(Type.Boolean({ description: "true turns the side panel to the map, for when the human asks for their progress" })),
+	}),
+	async execute(args) {
+		const result = await canvas("skills", { topic: args.topic, skills: args.skills, show: args.show ?? false });
+		if (!result?.ok) throw new Error(result?.error ?? "the skill map was not saved");
+		return { output: [{ type: "text", text: result.summary ?? "Saved." }] };
+	},
+});
+
 // ---------------------------------------------------------------------------------------------- the code editor
 
 /** A code editor tool's answer as tool output, or its error thrown. */
@@ -492,6 +522,7 @@ async function main(): Promise<void> {
 				drawTool,
 				checkpointTool,
 				skillTool,
+				skillMapTool,
 				codeOpenTool,
 				codeReadTool,
 				codeEditTool,
@@ -592,7 +623,7 @@ async function main(): Promise<void> {
 				}
 				case "tool_execution_start": {
 					const name = (event as { toolName?: string }).toolName ?? (event as { name?: string }).name ?? "tool";
-					if (name !== "sketch" && name !== "checkpoint" && name !== "code_mark") {
+					if (name !== "sketch" && name !== "checkpoint" && name !== "code_mark" && name !== "skill_map") {
 						const args = event.args as Record<string, unknown>;
 						emit({ type: "tool", name, summary: String(
 								args.command ??
