@@ -1,5 +1,6 @@
 mod app;
 mod bridge;
+mod code;
 mod cli;
 mod diff;
 mod durable;

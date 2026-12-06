@@ -23,6 +23,7 @@ use gpui::{
 use serde_json::{Value, json};
 
 use crate::{
+    code,
     diff,
     durable::{FromAgent, ToAgent},
     export::{self, Figure},
@@ -111,6 +112,39 @@ struct Pending {
 enum Target {
     Page,
     Sketch(usize, usize),
+    Code,
+}
+
+/// The code editor's place in the window (window px) and its scale.
+#[derive(Clone, Copy)]
+struct CodeGeom {
+    /// The scrolling body of the panel, below its header and above its status line.
+    body: Rect,
+    gutter: f32,
+    /// Window px of code px (0, 0) at the current scroll.
+    x0: f32,
+    y0: f32,
+    s: f32,
+    /// The visible code area in code px.
+    view_w: f32,
+    view_h: f32,
+}
+
+impl CodeGeom {
+    fn to_code(&self, x: f32, y: f32) -> (f32, f32) {
+        ((x - self.x0) / self.s, (y - self.y0) / self.s)
+    }
+}
+
+const SIDE_HEAD: f32 = 42.0;
+/// Space above the first line of code.
+const CODE_TOP: f32 = 8.0;
+
+/// A finger on the code: drags scroll it, a tap moves the cursor.
+struct CodeTouch {
+    start: (f32, f32),
+    last: (f32, f32),
+    moved: f32,
 }
 
 struct Anim {
@@ -322,6 +356,19 @@ pub struct Pad {
     /// The models the agent can switch to, as ("provider/id", display name).
     models: Vec<(SharedString, SharedString)>,
 
+    /// The file in the side panel's code editor.
+    code: Option<code::Doc>,
+    /// Width of a character cell of the code font at `code::FONT` (measured when drawn).
+    code_cell: f32,
+    /// The pen is inking on the code (rather than the page).
+    code_pen: bool,
+    /// The last ink stroke went on the code (undo and Jev follow it).
+    last_ink_code: bool,
+    code_touch: Option<CodeTouch>,
+    code_hover: Option<(f32, f32)>,
+    /// A mouse drag is selecting code.
+    code_drag: Option<(usize, usize)>,
+    code_checked: Instant,
 }
 
 /// The agent's model when none was picked (keep in step with agent/notebook-agent.ts).
@@ -539,7 +586,26 @@ impl Pad {
             config: None,
             font_names: Rc::new(Vec::new()),
             models: Vec::new(),
+            code: None,
+            code_cell: code::FONT * 0.6,
+            code_pen: false,
+            last_ink_code: false,
+            code_touch: None,
+            code_hover: None,
+            code_drag: None,
+            code_checked: Instant::now(),
         };
+        if let Some(saved) = pad.nb.code.clone() {
+            match code::Doc::restore(&saved) {
+                Ok(doc) => {
+                    pad.code = Some(doc);
+                    if saved.open {
+                        pad.open_side(false);
+                    }
+                }
+                Err(e) => pad.toast(e),
+            }
+        }
         // A run cut off by a crash is resumed by the agent and streams again.
         if let Some(parts) = pad.nb.open_agent() {
             parts.retain(|p| !matches!(p, Part::Text(t) if t.trim().is_empty()));
@@ -610,6 +676,10 @@ impl Pad {
 
     /// The panel's width when fully out.
     fn side_full_width(&self) -> f32 {
+        if self.code.is_some() {
+            // Code wants columns: about 90 of them at 100%.
+            return (self.window_w * 0.5).clamp(420.0, 880.0).min(self.window_w * 0.62);
+        }
         (self.window_w * 0.36).clamp(300.0, 520.0).min(self.window_w * 0.6)
     }
 
@@ -640,6 +710,9 @@ impl Pad {
     }
 
     fn side_key(&mut self, key: &vim::Key, cx: &mut Context<Self>) {
+        if self.code.is_some() {
+            return self.code_key(key, cx);
+        }
         let Some(side) = self.side.as_mut() else { return };
         let Some(mut cmd) = side.command.take() else {
             if key.ch.as_deref() == Some(":") {
@@ -661,6 +734,7 @@ impl Pad {
                     self.save();
                     cx.quit();
                 }
+                "code" => self.open_code(None, true),
                 other => self.toast(format!("Not a side panel command: :{other}  (try :q)")),
             },
             _ => {
@@ -676,9 +750,330 @@ impl Pad {
     fn slash_command(&mut self, cmd: &str) -> bool {
         match cmd {
             "side" => self.open_side(true),
+            "code" => self.open_code(None, true),
+            c if c.starts_with("code ") => self.open_code(Some(c[5..].trim()), true),
             _ => return false,
         }
         true
+    }
+
+    // ------------------------------------------------------------- code editor
+
+    /// Where the code editor is in the window, while the side panel shows it.
+    fn code_geom(&self) -> Option<CodeGeom> {
+        if !self.code.is_some() {
+            return None;
+        }
+        let doc = self.code.as_ref()?;
+        let (card, _) = self.side_layout()?;
+        let s = self.text_scale;
+        let body = Rect::new(card.x, card.y + SIDE_HEAD, card.w, (card.h - SIDE_HEAD - STATUS_H).max(10.0));
+        let digits = doc.editor.lines.len().to_string().len().max(3) as f32;
+        let gutter = (digits + 2.0) * self.code_cell * s * 0.86;
+        Some(CodeGeom {
+            body,
+            gutter,
+            x0: body.x + gutter - doc.scroll_x * s,
+            y0: body.y + CODE_TOP - doc.scroll * s,
+            s,
+            view_w: (body.w - gutter) / s,
+            view_h: (body.h - CODE_TOP) / s,
+        })
+    }
+
+    fn in_code(&self, x: f32, y: f32) -> bool {
+        self.side_open() && self.code_geom().is_some_and(|g| g.body.contains(x, y))
+    }
+
+    fn code_reveal(&mut self) {
+        let (Some(g), cell) = (self.code_geom(), self.code_cell) else { return };
+        if let Some(doc) = self.code.as_mut() {
+            doc.reveal(g.view_h, g.view_w, cell);
+        }
+    }
+
+    /// Open a file in the code editor (None: the one open last, or a scratch file).
+    fn open_code(&mut self, path: Option<&str>, focus: bool) {
+        let path = match path.filter(|p| !p.is_empty()) {
+            Some(p) => {
+                let p = code::expand_home(p);
+                if p.is_absolute() { p } else { self.code_dir().join(p) }
+            }
+            None if self.code.is_some() => {
+                self.open_side(focus);
+                return;
+            }
+            None => self.nb.code_files.last().map(|s| s.path.clone()).unwrap_or_else(|| self.code_dir().join("scratch.py")),
+        };
+        if let Err(e) = self.load_code(&path) {
+            return self.toast(e);
+        }
+        self.open_side(focus);
+    }
+
+    /// Relative paths are taken from the open file's folder, or the agent's workspace.
+    fn code_dir(&self) -> PathBuf {
+        self.code
+            .as_ref()
+            .and_then(|d| d.path.parent().map(PathBuf::from))
+            .unwrap_or_else(|| notebook::data_dir().join("workspace"))
+    }
+
+    /// Make `path` the file in the editor; the one it replaces is saved and remembered with its ink.
+    fn load_code(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if self.code.as_ref().is_some_and(|d| d.path == path) {
+            return Ok(());
+        }
+        let mut doc = match self.nb.code_files.iter().position(|s| s.path == path) {
+            Some(i) => code::Doc::restore(&self.nb.code_files[i])?,
+            None => code::Doc::open(path)?,
+        };
+        doc.told = 0;
+        if let Some(mut old) = self.code.take() {
+            if old.dirty() {
+                if let Err(e) = old.save() {
+                    self.toast(e);
+                }
+            }
+            self.nb.code_files.retain(|s| s.path != old.path);
+            self.nb.code_files.push(old.saved(false));
+        }
+        self.nb.code_files.retain(|s| s.path != doc.path);
+        self.code_pen = false;
+        self.code = Some(doc);
+        self.touch();
+        Ok(())
+    }
+
+    /// A key for the code editor (the panel has the keyboard).
+    fn code_key(&mut self, key: &vim::Key, cx: &mut Context<Self>) {
+        // Ink undo and text size work here as on the page.
+        if key.ctrl && key.key == "z" {
+            return self.perform(if key.shift { Action::Redo } else { Action::Undo }, cx);
+        }
+        if key.ctrl && matches!(key.key.as_str(), "=" | "+" | "-" | "0") {
+            self.set_text_scale(match key.key.as_str() {
+                "-" => self.text_scale / 1.1,
+                "0" => 1.0,
+                _ => self.text_scale * 1.1,
+            });
+            return self.toast(format!("Text size {:.0}%", self.text_scale * 100.0));
+        }
+        let Some(doc) = self.code.as_mut() else { return };
+        let outcome = doc.key(key);
+        match outcome {
+            vim::Outcome::None => {}
+            // ctrl+enter: ask about it. The composer takes the keyboard; the code (and any selection) goes along.
+            vim::Outcome::Send => {
+                self.focus_side(false);
+                self.thread = None;
+                self.editor.mode = Mode::Insert;
+                self.follow = true;
+                self.scroll_target = Some(f32::MAX);
+            }
+            vim::Outcome::Quit => self.close_side(),
+            vim::Outcome::Command(cmd) => self.code_command(&cmd, cx),
+        }
+        self.code_reveal();
+        self.touch();
+    }
+
+    /// A `:` command in the code editor.
+    fn code_command(&mut self, cmd: &str, cx: &mut Context<Self>) {
+        let (name, arg) = cmd.split_once(' ').map_or((cmd, ""), |(a, b)| (a, b.trim()));
+        if let Some(pattern) = cmd.strip_prefix("notfound ") {
+            return self.toast(format!("Not found: {pattern}"));
+        }
+        if let Ok(line) = cmd.parse::<usize>() {
+            if let Some(doc) = self.code.as_mut() {
+                doc.editor.row = line.clamp(1, doc.editor.lines.len()) - 1;
+                doc.editor.col = doc.editor.indent_of(doc.editor.row).len();
+            }
+            return;
+        }
+        let save = |this: &mut Self| -> bool {
+            let Some(doc) = this.code.as_mut() else { return false };
+            match doc.save() {
+                Ok(()) => {
+                    let name = doc.name();
+                    this.toast(format!("Wrote {name}"));
+                    true
+                }
+                Err(e) => {
+                    this.toast(e);
+                    false
+                }
+            }
+        };
+        match name {
+            "w" | "write" => {
+                if !arg.is_empty() {
+                    let path = code::expand_home(arg);
+                    let path = if path.is_absolute() { path } else { self.code_dir().join(path) };
+                    if let Some(doc) = self.code.as_mut() {
+                        doc.path = path;
+                    }
+                }
+                save(self);
+            }
+            "wq" | "x" => {
+                if save(self) {
+                    self.close_side();
+                }
+            }
+            "q" | "q!" | "close" => self.close_side(),
+            "qa" | "qa!" => {
+                save(self);
+                self.save();
+                cx.quit();
+            }
+            "e" | "edit" if !arg.is_empty() => self.open_code(Some(arg), true),
+            "e!" | "e" | "edit" => {
+                let Some(path) = self.code.as_ref().map(|d| d.path.clone()) else { return };
+                let keep = self.code.as_ref().map(|d| d.saved(true));
+                match code::Doc::open(&path) {
+                    Ok(mut doc) => {
+                        if let Some(k) = keep {
+                            doc.ink = k.ink;
+                            doc.notes = k.notes;
+                            doc.scroll = k.scroll;
+                            doc.editor.row = k.row.min(doc.editor.lines.len() - 1);
+                        }
+                        self.code = Some(doc);
+                        self.toast("Reloaded from disk");
+                    }
+                    Err(e) => self.toast(e),
+                }
+            }
+            "inkclear" | "clearink" => {
+                if let Some(doc) = self.code.as_mut() {
+                    doc.history.checkpoint(&doc.ink);
+                    doc.ink.clear();
+                    doc.notes.clear();
+                }
+                self.toast("Ink on the code cleared (ctrl+z brings it back)");
+            }
+            "set" => {
+                let Some(doc) = self.code.as_mut() else { return };
+                match arg.split_once('=') {
+                    Some(("ts" | "sw" | "shiftwidth" | "tabstop", n)) => {
+                        if let Ok(n) = n.parse::<usize>() {
+                            doc.editor.indent_unit = " ".repeat(n.clamp(1, 8));
+                        }
+                    }
+                    _ if arg == "noet" || arg == "noexpandtab" => doc.editor.indent_unit = "\t".into(),
+                    _ => self.toast(format!("Not a setting here: {arg}")),
+                }
+            }
+            "noh" | "nohlsearch" => {}
+            other => self.toast(format!("Not a code command: :{other}  (try :w :q :e <file> :<line> :inkclear)")),
+        }
+    }
+
+    /// The pen on the code: ink in code coordinates (a light tap moves the cursor instead).
+    fn code_pen_event(&mut self, x: f32, y: f32, pressure: f32, touching: bool, rubber: bool) {
+        let (Some(g), cell) = (self.code_geom(), self.code_cell) else { return };
+        let (cx_, cy) = g.to_code(x, y);
+        let tool = if rubber { Tool::Eraser } else { self.tool };
+        let color = COLORS[self.color];
+        if !self.code_pen && touching {
+            self.focus_side(true);
+        }
+        let Some(doc) = self.code.as_mut() else { return };
+        match (self.code_pen, touching) {
+            (false, true) => {
+                self.code_pen = true;
+                if tool == Tool::Eraser {
+                    doc.history.checkpoint(&doc.ink);
+                    ink::erase(&mut doc.ink, cx_, cy, ERASER_R);
+                } else {
+                    doc.ink.push(Stroke::new(tool, color, Sample { x: cx_, y: cy, pressure }));
+                }
+            }
+            (true, true) => {
+                if tool == Tool::Eraser {
+                    ink::erase(&mut doc.ink, cx_, cy, ERASER_R);
+                    doc.notes.retain(|n| (n.x - cx_).abs() > 30.0 || (n.y + 10.0 - cy).abs() > 16.0);
+                } else if let Some(s) = doc.ink.last_mut() {
+                    s.push(Sample { x: cx_, y: cy, pressure });
+                }
+            }
+            (true, false) => {
+                self.code_pen = false;
+                // A tap, not a mark: put the cursor there.
+                let tap = tool != Tool::Eraser
+                    && doc.ink.last().is_some_and(|s| {
+                        let (_, b) = s.shape();
+                        !s.by_agent && b[2] - b[0] < 7.0 && b[3] - b[1] < 7.0
+                    });
+                if tap {
+                    let s = doc.ink.pop().unwrap();
+                    let p = s.samples[0];
+                    let (row, col) = doc.hit(p.x, p.y, cell);
+                    doc.editor.row = row;
+                    doc.editor.col = col.min(doc.editor.lines[row].len().saturating_sub(usize::from(doc.editor.mode != Mode::Insert)));
+                } else {
+                    if tool != Tool::Eraser {
+                        let mut before = doc.ink.clone();
+                        before.pop();
+                        doc.history.checkpoint(&before);
+                    }
+                    self.last_ink_code = true;
+                    self.last_ink_change = Some(Instant::now());
+                    self.pen_new_ink = true;
+                    self.pen_lift_at = Some(Instant::now());
+                }
+                self.touch();
+            }
+            _ => {}
+        }
+    }
+
+    /// Fingers on the code: drag scrolls, a tap moves the cursor. Returns whether it was ours.
+    fn code_touch_event(&mut self, centroid: Option<(f32, f32)>) -> bool {
+        let Some(t) = self.code_touch.as_mut() else { return false };
+        let s = self.text_scale;
+        match centroid {
+            Some(c) => {
+                let (dx, dy) = (c.0 - t.last.0, c.1 - t.last.1);
+                t.moved = t.moved.max((c.0 - t.start.0).hypot(c.1 - t.start.1));
+                t.last = c;
+                if t.moved > 10.0 {
+                    if let Some(doc) = self.code.as_mut() {
+                        doc.scroll -= dy / s;
+                        doc.scroll_x -= dx / s;
+                    }
+                    if let Some(g) = self.code_geom() {
+                        if let Some(doc) = self.code.as_mut() {
+                            doc.clamp_scroll(g.view_h);
+                        }
+                    }
+                }
+            }
+            None => {
+                let t = self.code_touch.take().unwrap();
+                if t.moved <= 10.0 {
+                    self.code_click(t.start.0, t.start.1);
+                }
+            }
+        }
+        true
+    }
+
+    /// Put the code cursor at a window point (and give the panel the keyboard).
+    fn code_click(&mut self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let g = self.code_geom()?;
+        let cell = self.code_cell;
+        let (cx_, cy) = g.to_code(x, y);
+        self.focus_side(true);
+        let doc = self.code.as_mut()?;
+        let (row, col) = doc.hit(cx_, cy, cell);
+        if matches!(doc.editor.mode, Mode::Visual | Mode::VisualLine | Mode::Command) {
+            doc.editor.mode = Mode::Normal;
+        }
+        doc.editor.row = row;
+        doc.editor.col = if doc.editor.mode == Mode::Insert { col } else { col.min(doc.editor.lines[row].len().saturating_sub(1)) };
+        Some((row, col))
     }
 
     /// Whether the pen and fingers are ours: the window is focused and on
@@ -923,6 +1318,7 @@ impl Pad {
         self.erase_changed = false;
         self.last_erase = None;
         if changed {
+            self.last_ink_code = false;
             self.last_ink_change = Some(Instant::now());
             if self.stroke_by_pen {
                 self.pen_new_ink = true;
@@ -1013,8 +1409,20 @@ impl Pad {
                     self.tool = Tool::Pen;
                 }
             }
+            // Undo follows the ink: on the code while the code panel has the keyboard or was inked last.
+            Action::Undo | Action::Redo if self.code.is_some() && self.side_open() && (self.side_focused() || self.last_ink_code) => {
+                if let Some(doc) = self.code.as_mut() {
+                    if action == Action::Undo {
+                        doc.history.undo(&mut doc.ink);
+                    } else {
+                        doc.history.redo(&mut doc.ink);
+                    }
+                }
+                self.touch();
+            }
             Action::Undo => {
                 self.history.undo(&mut self.nb.ink);
+                self.last_ink_code = false;
                 self.touch();
             }
             Action::Redo => {
@@ -1045,22 +1453,36 @@ impl Pad {
     // ------------------------------------------------------------- talking
 
     fn screen_capture(&self) -> Option<Vec<u8>> {
-        if !self.window_active {
+        self.capture_region(0.0, self.viewport.0)
+    }
+
+    /// The side panel as the human sees it.
+    fn capture_side(&self) -> Option<Vec<u8>> {
+        self.capture_region(self.viewport.0, self.window_w - self.viewport.0)
+    }
+
+    /// A strip of the window (window px from `x0`, `width` wide, full height).
+    fn capture_region(&self, x0: f32, width: f32) -> Option<Vec<u8>> {
+        if !self.window_active || width < 2.0 {
             return None;
         }
         let geometry = self.geometry.lock().ok().and_then(|g| *g);
         let mut grim = std::process::Command::new("grim");
-        if let Some(g) = geometry {
-            let (x, y, w, h) = g.win;
-            let w = w.min(self.viewport.0);
-            grim.args(["-g", &format!("{},{} {}x{}", x.round(), y.round(), w.round(), h.round())]);
+        match geometry {
+            Some(g) => {
+                let (x, y, w, h) = g.win;
+                let w = w.min(x0 + width) - x0;
+                grim.args(["-g", &format!("{},{} {}x{}", (x + x0).round(), y.round(), w.round(), h.round())]);
+            }
+            None if x0 > 0.0 => return None,
+            None => {}
         }
         let out = grim.arg("-").output().ok()?;
         if !out.status.success() {
             return None;
         }
         let img = image::load_from_memory(&out.stdout).ok()?;
-        let (w, h) = (self.viewport.0.round() as u32, self.viewport.1.round() as u32);
+        let (w, h) = (width.round() as u32, self.viewport.1.round() as u32);
         let img = img.resize_exact(w, h, image::imageops::FilterType::Triangle);
         let mut png = Vec::new();
         img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
@@ -1093,11 +1515,94 @@ impl Pad {
         }
     }
 
+    /// What the agent hears about the code editor with a message: the file, where the human is in it,
+    /// its text when it changed, and their ink on it (in lines and columns, and as a picture).
+    /// Returns the context and how many ink changes on the code are news.
+    fn code_context(&mut self, images: &mut Vec<Vec<u8>>) -> (String, usize) {
+        if !self.side_open() || !self.code.is_some() {
+            return (String::new(), 0);
+        }
+        let cell = self.code_cell;
+        let geom = self.code_geom();
+        let Some(doc) = self.code.as_ref() else { return (String::new(), 0) };
+        let changes = doc.ink_changes();
+        let news = changes.added.len() + changes.erased.len();
+        let e = &doc.editor;
+        let n = e.lines.len();
+        let (first, last) = geom.map_or((1, n), |g| ((doc.scroll / code::LH) as usize + 1, (((doc.scroll + g.view_h) / code::LH) as usize).min(n)));
+        let mut out = format!(
+            "\n\n<code_editor>\nThe human has {} open in the side panel code editor ({}, {n} lines{}). Its cursor is on line {}, column {}{}; they can see lines {first}-{last}.",
+            doc.path.display(),
+            doc.syntax,
+            if doc.dirty() { ", unsaved changes" } else { "" },
+            e.row + 1,
+            e.col + 1,
+            match e.mode {
+                Mode::Insert => " (typing)",
+                _ => "",
+            },
+        );
+        if let Some(((r0, c0), (r1, c1))) = e.selection() {
+            let picked = if e.mode == Mode::VisualLine || r1 > r0 {
+                format!("lines {}-{}", r0 + 1, r1 + 1)
+            } else {
+                format!("line {}, columns {}-{}", r0 + 1, c0 + 1, c1 + 1)
+            };
+            out.push_str(&format!("\nThey have selected {picked}:\n```\n{}\n```", doc.numbered(r0 + 1, r1 + 1)));
+        }
+        if doc.told != doc.text_hash() {
+            if n <= 600 {
+                out.push_str(&format!("\nThe file as it is now (line numbers as in the gutter):\n```\n{}\n```", doc.numbered(1, n)));
+            } else {
+                let a = first.saturating_sub(40).max(1);
+                out.push_str(&format!(
+                    "\nThe file is long; lines {a}-{} as they are now (code_read shows the rest):\n```\n{}\n```",
+                    (last + 40).min(n),
+                    doc.numbered(a, last + 40)
+                ));
+            }
+        } else {
+            out.push_str("\nIts text has not changed since you last saw it.");
+        }
+        if !changes.added.is_empty() {
+            let marks: Vec<String> = changes
+                .added
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| format!("{}. {}", i + 1, doc.describe(&doc.ink[k], cell)))
+                .collect();
+            out.push_str(&format!("\nThey drew on the code with the pen ({} stroke(s)), over:\n{}", changes.added.len(), marks.join("\n")));
+        }
+        if !changes.erased.is_empty() {
+            out.push_str("\nThey erased some ink on the code.");
+        }
+        let visible_ink = doc.ink.iter().any(|s| {
+            let (_, b) = s.shape();
+            b[3] > doc.scroll && b[1] < doc.scroll + geom.map_or(0.0, |g| g.view_h)
+        });
+        if news > 0 || visible_ink {
+            if let Some(png) = self.capture_side() {
+                images.push(png);
+                out.push_str(&format!(
+                    "\nImage {}: the code editor as the human sees it, with their ink (dark) and yours (terracotta).",
+                    images.len()
+                ));
+            }
+        }
+        out.push_str("\nTo point at code, mark it with code_mark (lines and columns as numbered here); to change it, use code_edit.\n</code_editor>");
+        if let Some(doc) = self.code.as_mut() {
+            doc.told = doc.text_hash();
+            doc.mark_seen();
+        }
+        (out, news)
+    }
+
     /// Send a message (typed text, a comment on a passage, or just ink).
     fn send(&mut self, text: String, quote: Option<String>) -> bool {
         let changes = self.ink_changes();
         let human_changes = changes.added.len() + changes.erased.len();
-        if text.trim().is_empty() && human_changes == 0 {
+        let code_news = if self.side_open() { self.code.as_ref().map_or(0, |d| { let c = d.ink_changes(); c.added.len() + c.erased.len() }) } else { 0 };
+        if text.trim().is_empty() && human_changes == 0 && code_news == 0 {
             self.toast("Write or draw something first");
             return false;
         }
@@ -1173,8 +1678,11 @@ impl Pad {
             context.push_str(&format!("\nThe human {} on the page since your last look.", what.join(" and ")));
         }
         context.push_str("\n</notebook>");
+        let (code_context, code_news) = self.code_context(&mut images);
+        context.push_str(&code_context);
+        let human_changes = human_changes + code_news;
         let mut body = if text.trim().is_empty() {
-            "(No typed message: look at what I drew or marked on the page.)".to_owned()
+            "(No typed message: look at what I drew or marked on the page or the code.)".to_owned()
         } else {
             text.clone()
         };
@@ -1223,7 +1731,9 @@ impl Pad {
     }
 
     fn ask_jev(&mut self) {
-        let image = self.screen_capture().or_else(|| {
+        // Writing on the code: Jev looks at the code panel.
+        let on_code = self.last_ink_code && self.side_open();
+        let image = on_code.then(|| self.capture_side()).flatten().or_else(|| self.screen_capture()).or_else(|| {
             let view = self.view_rect();
             let layers: Vec<export::Layer> = self
                 .nb
@@ -1440,6 +1950,120 @@ impl Pad {
                     json!({"ok": true, "summary": format!("Sketched {n} item(s) in your reply ({SKETCH_W:.0}x{height:.0}).")})
                 }
             }
+            "code_open" => {
+                let Some(path) = payload.get("path").and_then(Value::as_str) else {
+                    return json!({"ok": false, "error": "no path"});
+                };
+                let path = code::expand_home(path);
+                if let Some(content) = payload.get("content").and_then(Value::as_str) {
+                    // New content for the file: written to disk, then shown (an open copy takes it as an undoable change).
+                    let mut body = content.to_owned();
+                    if !body.ends_with('\n') {
+                        body.push('\n');
+                    }
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    if let Err(e) = std::fs::write(&path, body) {
+                        return json!({"ok": false, "error": format!("cannot write {}: {e}", path.display())});
+                    }
+                    if let Some(doc) = self.code.as_mut().filter(|d| d.path == path) {
+                        doc.check_disk();
+                    }
+                }
+                if let Err(e) = self.load_code(&path) {
+                    return json!({"ok": false, "error": e});
+                }
+                // The human may be typing: the panel opens beside them without taking the keyboard.
+                self.open_side(false);
+                let line = payload.get("line").and_then(Value::as_u64).map(|l| l as usize);
+                let doc = self.code.as_mut().unwrap();
+                if let Some(l) = line {
+                    doc.editor.row = l.clamp(1, doc.editor.lines.len()) - 1;
+                    doc.editor.col = doc.editor.indent_of(doc.editor.row).len();
+                }
+                let summary = format!(
+                    "{} is open in the side panel ({} lines, {}). Its lines are numbered from 1 as in the gutter.",
+                    doc.path.display(),
+                    doc.editor.lines.len(),
+                    doc.syntax
+                );
+                doc.told = doc.text_hash();
+                self.code_reveal();
+                json!({"ok": true, "summary": summary})
+            }
+            "code_read" => {
+                let Some(doc) = self.code.as_mut() else { return json!({"ok": false, "error": "no file is open in the code editor"}) };
+                let n = doc.editor.lines.len();
+                let from = payload.get("start").and_then(Value::as_u64).map_or(1, |v| v as usize);
+                let to = payload.get("end").and_then(Value::as_u64).map_or(n, |v| v as usize).min(from + 799);
+                doc.told = doc.text_hash();
+                json!({"ok": true, "summary": format!("{} ({} lines, {}{})\n{}", doc.path.display(), n, doc.syntax, if doc.dirty() { ", unsaved changes" } else { "" }, doc.numbered(from, to))})
+            }
+            "code_edit" => {
+                let Some(doc) = self.code.as_mut() else { return json!({"ok": false, "error": "no file is open in the code editor"}) };
+                let edits: Vec<(String, String)> = payload
+                    .get("edits")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .map(|e| {
+                                let s = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+                                (s("old"), s("new"))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match doc.apply_edits(&edits) {
+                    Ok(spans) => {
+                        let saved = doc.save();
+                        let first = spans.iter().map(|s| s.0).min().unwrap_or(0);
+                        doc.editor.row = first.min(doc.editor.lines.len() - 1);
+                        let shown: Vec<String> = spans
+                            .iter()
+                            .map(|&(a, b)| doc.numbered(a.saturating_sub(1).max(1), b + 2))
+                            .collect();
+                        doc.told = doc.text_hash();
+                        self.code_reveal();
+                        let note = saved.err().map(|e| format!(" (not saved: {e})")).unwrap_or_default();
+                        json!({"ok": true, "summary": format!("Applied {} edit(s){note}; the file now has {} lines. Around the changes:\n{}", spans.len(), self.code.as_ref().unwrap().editor.lines.len(), shown.join("\n...\n"))})
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
+            "code_mark" => {
+                let cell = self.code_cell;
+                let view = self.code_geom().map(|g| g.view_h);
+                let Some(doc) = self.code.as_mut() else { return json!({"ok": false, "error": "no file is open in the code editor"}) };
+                if payload.get("clear").and_then(Value::as_bool).unwrap_or(false) {
+                    doc.ink.retain(|s| !s.by_agent);
+                    doc.notes.clear();
+                    self.anims.retain(|a| !matches!(a.target, Target::Code));
+                }
+                let marks = payload.get("marks").and_then(Value::as_array).cloned().unwrap_or_default();
+                if marks.is_empty() {
+                    return json!({"ok": true, "summary": "Cleared your marks on the code."});
+                }
+                let (ops, first) = match doc.marks(&marks, cell) {
+                    Ok(x) => x,
+                    Err(e) => return json!({"ok": false, "error": e}),
+                };
+                // Bring the marks into view.
+                if let Some(h) = view {
+                    let y = (first - 1) as f32 * code::LH;
+                    if y < doc.scroll || y > doc.scroll + h - 3.0 * code::LH {
+                        doc.scroll = (y - 3.0 * code::LH).max(0.0);
+                        doc.clamp_scroll(h);
+                    }
+                }
+                let built = ops::build(&ops, 1.0, (0.0, 0.0));
+                let n = built.strokes.len() + built.notes.len();
+                doc.notes.extend(built.notes);
+                for stroke in built.strokes {
+                    self.anims.push_back(Anim { target: Target::Code, stroke, shown: 1 });
+                }
+                json!({"ok": true, "summary": format!("Marked {n} item(s) on the code.")})
+            }
             other => json!({"ok": false, "error": format!("unknown op {other}")}),
         }
     }
@@ -1482,6 +2106,16 @@ impl Pad {
                     if let Some(Part::Sketch { strokes, .. }) = parts.get_mut(p) {
                         strokes.push(a.stroke);
                     }
+                }
+            }
+            Target::Code => {
+                if let Some(doc) = self.code.as_mut() {
+                    // Agent ink is not news to the agent.
+                    doc.seen_ink.push(a.stroke.id);
+                    if let Some(s) = doc.sent_ink.as_mut() {
+                        s.push(a.stroke.clone());
+                    }
+                    doc.ink.push(a.stroke);
                 }
             }
         }
@@ -1683,6 +2317,21 @@ impl Pad {
                     return true;
                 }
                 let (x, y) = self.map_input(x, y);
+                // On the code: ink stays with the code it marks.
+                if self.code_pen || (!self.pen_down && !self.side_pen && self.in_code(x, y)) {
+                    self.pen_hover = None;
+                    self.pen_in_range = in_range;
+                    self.rubber = rubber;
+                    self.code_hover = in_range.then_some((x, y));
+                    if touching || self.code_pen {
+                        self.stroke_by_pen = true;
+                        self.code_pen_event(x, y, pressure, touching, rubber);
+                    }
+                    return true;
+                }
+                if self.code_hover.take().is_some() && !touching {
+                    self.pen_in_range = in_range;
+                }
                 if self.side_pen || (touching && !self.pen_down && self.in_side(x, y)) {
                     if !self.side_pen {
                         self.side_tap(x, y);
@@ -1751,6 +2400,9 @@ impl Pad {
                 if g.inking {
                     self.end();
                 }
+                self.code_touch = None;
+                self.side_touch = false;
+                return true;
             }
             return false;
         }
@@ -1767,11 +2419,16 @@ impl Pad {
         if self.gesture.is_none() {
             if self.side_touch {
                 self.side_touch = n > 0;
-                return false;
+                return self.code_touch_event(centroid);
             }
             if let Some(c) = centroid.filter(|c| self.in_side(c.0, c.1)) {
                 self.side_touch = true;
-                self.side_tap(c.0, c.1);
+                if self.in_code(c.0, c.1) {
+                    self.focus_side(true);
+                    self.code_touch = Some(CodeTouch { start: c, last: c, moved: 0.0 });
+                } else {
+                    self.side_tap(c.0, c.1);
+                }
                 return true;
             }
         }
@@ -2541,10 +3198,15 @@ impl Pad {
             }
             "top" => self.scroll_target = Some(0.0),
             "side" => self.open_side(true),
+            "code" => self.open_code(None, true),
+            c if c.starts_with("code ") || c.starts_with("e ") || c.starts_with("edit ") => {
+                let path = c.split_once(' ').map_or("", |(_, p)| p.trim()).to_owned();
+                self.open_code(Some(&path), true);
+            }
             "config" | "settings" | "set" | "font" | "fonts" | "theme" => self.config = Some(ConfigMenu { row: 0, picker: None }),
             "dark" => self.set_dark(true),
             "light" => self.set_dark(false),
-            other => self.toast(format!("Not a command: :{other}  (try :w :q :new :auto :stop :inkclear :config :side)")),
+            other => self.toast(format!("Not a command: :{other}  (try :w :q :new :auto :stop :inkclear :config :side :code)")),
         }
     }
 
@@ -2853,6 +3515,38 @@ impl Pad {
                 dirty = true;
             }
         }
+        // The code editor: autosave after a pause, take changes made on disk, fade the agent's edit flashes.
+        let mut note = None;
+        let mut saved = false;
+        if let Some(doc) = self.code.as_mut() {
+            if doc.changed_at.is_some_and(|t| t.elapsed() > Duration::from_millis(1500)) && doc.editor.mode != Mode::Insert {
+                match doc.save() {
+                    Ok(()) => saved = true,
+                    Err(e) => {
+                        doc.changed_at = None;
+                        note = Some(e);
+                    }
+                }
+                dirty = true;
+            }
+            if self.code_checked.elapsed() > Duration::from_secs(1) {
+                self.code_checked = Instant::now();
+                if let Some(m) = doc.check_disk() {
+                    note = Some(m);
+                    dirty = true;
+                }
+            }
+            if !doc.flash.is_empty() {
+                doc.flash.retain(|f| f.2.elapsed() < Duration::from_millis(2200));
+                dirty = true;
+            }
+        }
+        if let Some(m) = note {
+            self.toast(m);
+        }
+        if saved {
+            self.touch(); // the notebook no longer needs to keep the unsaved text
+        }
         // The comment box being written stays on screen: its bottom (where you type), or its top if it's taller than the view.
         if self.reveal_comment && self.comment.is_some() {
             if let Some((top, bottom)) = self.measured.borrow().comment {
@@ -2952,6 +3646,7 @@ impl Pad {
         if self.listen
             && self.pen_new_ink
             && !self.pen_down
+            && !self.code_pen
             && !self.agent_busy
             && self.jev_pending.is_none()
             && self.pen_lift_at.is_some_and(|t| t.elapsed() > Duration::from_millis(1200))
@@ -2982,6 +3677,8 @@ impl Pad {
         }
         let origins: HashSet<u64> = self.nb.ink.iter().map(|s| s.origin).collect();
         self.nb.ink_times.retain(|k, _| origins.contains(k));
+        let open = self.side_open();
+        self.nb.code = self.code.as_ref().map(|d| d.saved(open));
         if let Err(e) = self.nb.save(&notebook::path()) {
             self.toast(format!("Could not save: {e}"));
         }
@@ -4012,6 +4709,9 @@ impl Pad {
                                         "write" => "Wrote".to_owned(),
                                         "edit" => "Edited".to_owned(),
                                         "skill" => "Using skill".to_owned(),
+                                        "code_open" => "Opened".to_owned(),
+                                        "code_read" => "Read code".to_owned(),
+                                        "code_edit" => "Edited code".to_owned(),
                                         other => other.to_owned(),
                                     }))
                                     // One line, cut at the column with an ellipsis (syncpi's .tool-arg).
@@ -4158,10 +4858,60 @@ impl Pad {
         let (card, close) = self.side_layout()?;
         let focused = side.focused;
         let mono_small = |color: u32| div().font_family(mono()).text_size(px(11.0)).text_color(rgb(color));
-        let foot = match &side.command {
-            Some(cmd) => mono_small(p().ink).child(format!(":{cmd}▏")),
-            None if focused => mono_small(p().faint).child(":q close · ctrl+w notebook"),
-            None => mono_small(p().faint).child("ctrl+w focus"),
+        let (head, body, foot) = match (self.code.as_ref(), self.code_geom()) {
+            (Some(doc), Some(g)) => {
+                let e = &doc.editor;
+                let dir = doc.path.parent().map(|d| {
+                    let d = d.display().to_string();
+                    let home = std::env::var("HOME").unwrap_or_default();
+                    if !home.is_empty() && d.starts_with(&home) { format!("~{}", &d[home.len()..]) } else { d }
+                });
+                let head = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_w_0()
+                    .pr(px(40.0))
+                    .child(div().flex_none().font_family(mono()).text_size(px(12.5)).text_color(rgb(p().ink)).child(doc.name()))
+                    .when(doc.dirty(), |d| d.child(div().flex_none().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(p().terra))))
+                    .child(div().min_w_0().truncate().font_family(mono()).text_size(px(10.5)).text_color(rgb(p().faint)).child(dir.unwrap_or_default()))
+                    .child(div().flex_1())
+                    .child(div().flex_none().text_size(px(11.0)).text_color(rgb(p().muted)).child(doc.syntax.clone()));
+                let left = match e.mode {
+                    Mode::Command => mono_small(p().ink).child(format!("{}{}▏", e.prompt, e.command)),
+                    mode => mono_small(if mode == Mode::Insert { p().terra } else { p().muted }).child(format!("{}  {}", mode.label(), e.pending_keys())),
+                };
+                let foot = div()
+                    .flex()
+                    .w_full()
+                    .items_center()
+                    .child(left)
+                    .child(div().flex_1())
+                    .child(mono_small(p().faint).child(format!(
+                        "Ln {}, Col {}   {}",
+                        e.row + 1,
+                        e.col + 1,
+                        if focused { "ctrl+enter ask · ctrl+w notebook" } else { "ctrl+w edit" }
+                    )));
+                (head.into_any_element(), self.render_code(doc, g, focused, cx), foot.into_any_element())
+            }
+            _ => {
+                let foot = match &side.command {
+                    Some(cmd) => mono_small(p().ink).child(format!(":{cmd}▏")),
+                    None if focused => mono_small(p().faint).child(":q close · ctrl+w notebook"),
+                    None => mono_small(p().faint).child("ctrl+w focus"),
+                };
+                let head = div().font_family(mono()).text_size(px(10.5)).text_color(rgb(p().muted)).child("SIDE");
+                let body = div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.0))
+                    .text_color(rgb(p().faint))
+                    .child("Nothing here yet");
+                (head.into_any_element(), body.into_any_element(), foot.into_any_element())
+            }
         };
         let el = abs(card)
             .occlude()
@@ -4194,25 +4944,16 @@ impl Pad {
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .h(px(42.0))
+                    .h(px(SIDE_HEAD))
                     .flex_none()
                     .px(px(16.0))
                     .flex()
                     .items_center()
                     .gap(px(9.0))
-                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(if focused { p().terra } else { p().faint })))
-                    .child(div().font_family(mono()).text_size(px(10.5)).text_color(rgb(p().muted)).child("SIDE")),
+                    .child(div().flex_none().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(if focused { p().terra } else { p().faint })))
+                    .child(div().flex_1().min_w_0().child(head)),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.0))
-                    .text_color(rgb(p().faint))
-                    .child("Nothing here yet"),
-            )
+            .child(body)
             .child(
                 div()
                     .h(px(STATUS_H))
@@ -4246,6 +4987,251 @@ impl Pad {
                     ),
             );
         Some(el.into_any_element())
+    }
+
+    /// The code editor: gutter, highlighted lines, selection, cursor, the agent's edit flashes, and ink.
+    fn render_code(&self, doc: &code::Doc, g: CodeGeom, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+        let e = &doc.editor;
+        let s = g.s;
+        let cell = self.code_cell;
+        let lh = code::LH * s;
+        let n = e.lines.len();
+        let first = ((doc.scroll / code::LH).floor().max(0.0) as usize).min(n);
+        let last = (((doc.scroll + g.view_h) / code::LH).ceil() as usize + 1).min(n);
+        let tokens = doc.tokens(first, last);
+        // Local px in the body of code px / a row.
+        let lx = |x: f32| g.gutter + (x - doc.scroll_x) * s;
+        let ly = |row: usize| CODE_TOP + (row as f32 * code::LH - doc.scroll) * s;
+        let char_x = |row: usize, col: usize| lx(code::PAD + doc.col_x(row, col, cell));
+        let base = font(mono());
+
+        let mut body = div()
+            .id("code")
+            .relative()
+            .flex_1()
+            .overflow_hidden()
+            .bg(rgb(p().paper))
+            .font_family(mono())
+            .text_size(px(code::FONT * s))
+            .line_height(px(lh))
+            .cursor(CursorStyle::IBeam);
+        // Backgrounds: the cursor's line, the agent's fresh edits, the selection.
+        for row in first..last {
+            let y = ly(row);
+            if row == e.row && focused && e.selection().is_none() {
+                body = body.child(div().absolute().left(px(0.0)).top(px(y)).w_full().h(px(lh)).bg(tint(p().ink, 0x0a)));
+            }
+            if let Some(f) = doc.flash.iter().find(|f| row >= f.0 && row < f.1) {
+                let t = f.2.elapsed().as_secs_f32() / 2.2;
+                let a = ((1.0 - t).clamp(0.0, 1.0) * 70.0) as u8;
+                body = body.child(div().absolute().left(px(0.0)).top(px(y)).w_full().h(px(lh)).bg(tint(p().terra, a)));
+            }
+        }
+        if let Some(((r0, c0), (r1, c1))) = e.selection() {
+            let linewise = e.mode == Mode::VisualLine;
+            for row in r0.max(first)..=r1.min(last.saturating_sub(1)) {
+                let len = e.lines[row].len();
+                let a = if row == r0 && !linewise { c0 } else { 0 };
+                let b = if row == r1 && !linewise { (c1 + 1).min(len.max(1)) } else { len };
+                let x0 = char_x(row, a);
+                let x1 = char_x(row, b).max(x0 + cell * s * 0.6);
+                body = body.child(div().absolute().left(px(x0)).top(px(ly(row))).w(px(x1 - x0)).h(px(lh)).bg(tint(p().accent, 0x30)));
+            }
+        }
+        // The bracket matching the one at the cursor.
+        if focused && e.mode == Mode::Normal {
+            if let Some((br, bc)) = e.matching_bracket() {
+                let here = (e.row, (e.col..e.lines[e.row].len()).find(|&c| "()[]{}".contains(e.lines[e.row][c])).unwrap_or(e.col));
+                for (r, c) in [here, (br, bc)] {
+                    if r >= first && r < last {
+                        let x = char_x(r, c);
+                        body = body.child(
+                            div().absolute().left(px(x)).top(px(ly(r) + 1.0)).w(px(char_x(r, c + 1) - x)).h(px(lh - 2.0)).rounded(px(2.0)).border_1().border_color(tint(p().muted, 0x99)),
+                        );
+                    }
+                }
+            }
+        }
+        // Gutter.
+        body = body.child(div().absolute().left(px(0.0)).top(px(0.0)).w(px(g.gutter)).h_full().bg(rgb(p().paper)).border_r_1().border_color(rgb(p().rule)));
+        for (k, row) in (first..last).enumerate() {
+            let y = ly(row);
+            let num_color = if row == e.row { p().muted } else { p().faint };
+            body = body.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(y))
+                    .w(px(g.gutter - cell * s * 0.9))
+                    .h(px(lh))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .text_size(px(code::FONT * s * 0.82))
+                    .text_color(rgb(num_color))
+                    .child((row + 1).to_string()),
+            );
+            // The text, its tokens coloured, tabs drawn as spaces.
+            let mut text = String::new();
+            let mut runs = Vec::new();
+            let mut at = 0usize;
+            for t in tokens.get(k).map(|t| t.as_slice()).unwrap_or(&[]) {
+                let mut piece = String::with_capacity(t.text.len());
+                for c in t.text.chars() {
+                    if c == '\t' {
+                        let w = 4 - at % 4;
+                        piece.extend(std::iter::repeat_n(' ', w));
+                        at += w;
+                    } else {
+                        piece.push(c);
+                        at += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0).max(1);
+                    }
+                }
+                let f = Font {
+                    weight: if t.bold { FontWeight::BOLD } else { FontWeight::NORMAL },
+                    style: if t.italic { FontStyle::Italic } else { FontStyle::Normal },
+                    ..base.clone()
+                };
+                runs.push(TextRun { len: piece.len(), font: f, color: hsla(t.color), background_color: None, underline: None, strikethrough: None });
+                text.push_str(&piece);
+            }
+            if text.is_empty() {
+                continue;
+            }
+            // Clip what scrolled left under the gutter.
+            body = body.child(
+                div()
+                    .absolute()
+                    .left(px(g.gutter))
+                    .top(px(y))
+                    .right(px(0.0))
+                    .h(px(lh))
+                    .overflow_hidden()
+                    .child(div().absolute().left(px(lx(code::PAD) - g.gutter)).top(px(0.0)).whitespace_nowrap().child(StyledText::new(text).with_runs(runs))),
+            );
+        }
+        // The cursor: a block in normal mode, a bar while typing.
+        if focused && e.mode != Mode::Command && e.row >= first && e.row < last {
+            let x = char_x(e.row, e.col);
+            let w = (char_x(e.row, e.col + 1) - x).max(cell * s);
+            let y = ly(e.row);
+            let cursor = if e.mode == Mode::Insert {
+                div().absolute().left(px(x - 1.0)).top(px(y + 2.0)).w(px(2.0)).h(px(lh - 4.0)).bg(rgb(p().accent))
+            } else {
+                div().absolute().left(px(x)).top(px(y + 2.0)).w(px(w)).h(px(lh - 4.0)).rounded(px(2.0)).bg(tint(p().accent, 0x60))
+            };
+            body = body.child(cursor.with_animation(
+                "code-cursor",
+                Animation::new(Duration::from_millis(1060)).repeat().with_easing(pulsating_between(0.0, 1.0)),
+                |el, t| el.opacity(if t < 0.55 { 1.0 } else { 0.3 }),
+            ));
+        }
+        // The agent's notes beside the code.
+        for note in &doc.notes {
+            let y = CODE_TOP + (note.y - doc.scroll) * s;
+            if y < -40.0 || y > g.body.h {
+                continue;
+            }
+            body = body.child(
+                div()
+                    .absolute()
+                    .left(px(lx(note.x)))
+                    .top(px(y))
+                    .max_w(px(360.0 * s))
+                    .font_family(serif())
+                    .italic()
+                    .text_size(px(note.size * s))
+                    .line_height(px(note.size * s * 1.25))
+                    .text_color(rgb(theme::ink(note.color)))
+                    .child(note.text.clone()),
+            );
+        }
+        // Ink: the human's and the agent's, in code px, scrolled and scaled with the text.
+        let (top, bottom) = (doc.scroll - 40.0, doc.scroll + g.view_h + 40.0);
+        let mut visible: Vec<Painted> = doc
+            .ink
+            .iter()
+            .filter_map(|st| {
+                let (outline, b) = st.shape();
+                (b[3] > top && b[1] < bottom).then(|| (outline, theme::ink(st.color), st.alpha()))
+            })
+            .collect();
+        if let Some(a) = self.anims.front().filter(|a| matches!(a.target, Target::Code)) {
+            let partial = Stroke { samples: a.stroke.samples[..a.shown.min(a.stroke.samples.len())].to_vec(), ..a.stroke.clone() };
+            visible.push((Rc::new(partial.outline()), theme::ink(partial.color), partial.alpha()));
+        }
+        let hover = self.code_hover.filter(|_| self.window_active);
+        let (tool, ink_color) = (self.effective_tool(), theme::ink(COLORS[self.color]));
+        let (x0, y0) = (g.x0, g.y0);
+        body = body.child(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    for (outline, color, alpha) in &visible {
+                        ui::paint_polygon_at(window, outline, x0, y0, s, *color, *alpha);
+                    }
+                    if let Some((x, y)) = hover {
+                        match tool {
+                            Tool::Eraser => ui::ring(window, x, y, ERASER_R * s, p().muted, 0.9),
+                            Tool::Marker => ui::dot(window, x, y, 6.0 * s, ink_color, 0.35),
+                            _ => ui::dot(window, x, y, 1.8, ink_color, 0.9),
+                        }
+                    }
+                },
+            )
+            .absolute()
+            .size_full(),
+        );
+        body.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                this.focus.focus(window);
+                let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
+                this.code_drag = this.code_click(x, y);
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        )
+        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            if this.mouse.take().is_some() {
+                cx.notify();
+            }
+            let Some(from) = this.code_drag.filter(|_| ev.dragging()) else { return };
+            let (Some(g), cell) = (this.code_geom(), this.code_cell) else { return };
+            let (x, y) = g.to_code(f32::from(ev.position.x), f32::from(ev.position.y));
+            if let Some(doc) = this.code.as_mut() {
+                let (row, col) = doc.hit(x, y, cell);
+                if (row, col) != from || doc.editor.mode == Mode::Visual {
+                    if doc.editor.mode != Mode::Visual {
+                        doc.editor.mode = Mode::Visual;
+                        doc.editor.anchor = from;
+                    }
+                    doc.editor.row = row;
+                    doc.editor.col = col.min(doc.editor.lines[row].len().saturating_sub(1));
+                }
+            }
+            cx.notify();
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.code_drag = None;
+                cx.notify();
+            }),
+        )
+        .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+            let d = ev.delta.pixel_delta(px(code::LH * this.text_scale));
+            let view = this.code_geom().map(|g| g.view_h);
+            let s = this.text_scale;
+            if let (Some(doc), Some(h)) = (this.code.as_mut(), view) {
+                doc.scroll -= f32::from(d.y) / s;
+                doc.scroll_x -= f32::from(d.x) / s;
+                doc.clamp_scroll(h);
+            }
+            cx.stop_propagation();
+            cx.notify();
+        }))
+        .into_any_element()
     }
 
     fn render_config(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -4574,6 +5560,15 @@ impl Render for Pad {
         ZOOM.with(|z| z.set(self.zoom));
         self.scale = window.scale_factor();
         self.window_active = window.is_window_active();
+        if self.code.is_some() {
+            // The code font's cell, so ink and the agent's marks land on the right characters.
+            let run = TextRun { len: 10, font: font(mono()), color: hsla(p().ink), background_color: None, underline: None, strikethrough: None };
+            let shaped = window.text_system().shape_line("0000000000".into(), px(code::FONT), &[run], None);
+            let cell = f32::from(shaped.width) / 10.0;
+            if cell > 1.0 {
+                self.code_cell = cell;
+            }
+        }
         if !self.scroll_target.is_some() {
             self.scroll = self.scroll.clamp(0.0, self.max_scroll().max(self.scroll));
         }

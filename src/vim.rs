@@ -59,6 +59,14 @@ pub struct Editor {
     pub anchor: (usize, usize),
     /// The `:` command line being typed.
     pub command: String,
+    /// What the command line is: ':' for a command, '/' or '?' for a search.
+    pub prompt: char,
+    /// One level of indentation (`>>`, Tab, new lines copy the line's own indent).
+    pub indent_unit: String,
+    /// Editing code rather than a message: `:w` / `:q` etc. come back as commands for the host.
+    pub code: bool,
+    /// The last search, and whether it went backwards (`?`).
+    pub search: Option<(String, bool)>,
     count: String,
     pending: Option<char>,
     pending_count: usize,
@@ -102,6 +110,10 @@ impl Editor {
             mode: Mode::Insert,
             anchor: (0, 0),
             command: String::new(),
+            prompt: ':',
+            indent_unit: "    ".to_owned(),
+            code: false,
+            search: None,
             count: String::new(),
             pending: None,
             pending_count: 1,
@@ -169,7 +181,8 @@ impl Editor {
         s
     }
 
-    fn snapshot(&mut self) {
+    /// Remember the text for `u` (the host calls this before changing the text itself).
+    pub fn snapshot(&mut self) {
         self.undo.push(Snapshot {
             lines: self.lines.clone(),
             row: self.row,
@@ -293,6 +306,44 @@ impl Editor {
             p = n;
         }
         p
+    }
+
+    /// Find `pattern` from the cursor (wrapping), forwards or backwards; moves the cursor there.
+    pub fn find(&mut self, pattern: &str, backward: bool) -> bool {
+        let pat: Vec<char> = pattern.chars().collect();
+        if pat.is_empty() {
+            return false;
+        }
+        // Smart case: lowercase patterns match any case.
+        let fold = !pattern.chars().any(char::is_uppercase);
+        let eq = |a: char, b: char| if fold { a.to_lowercase().eq(b.to_lowercase()) } else { a == b };
+        let hit = |line: &[char], at: usize| at + pat.len() <= line.len() && pat.iter().enumerate().all(|(i, &p)| eq(line[at + i], p));
+        let all: Vec<(usize, usize)> = self
+            .lines
+            .iter()
+            .enumerate()
+            .flat_map(|(r, line)| (0..line.len()).filter(|&c| hit(line, c)).map(move |c| (r, c)))
+            .collect();
+        let here = (self.row, self.col);
+        let found = if backward {
+            all.iter().rev().find(|&&p| p < here).or(all.last())
+        } else {
+            all.iter().find(|&&p| p > here).or(all.first())
+        };
+        match found {
+            Some(&(r, c)) => {
+                self.row = r;
+                self.col = c;
+                self.want_col = c;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Leading whitespace of a line.
+    pub fn indent_of(&self, row: usize) -> Vec<char> {
+        self.lines[row].iter().take_while(|c| **c == ' ' || **c == '\t').copied().collect()
     }
 
     fn first_non_blank(&self, row: usize) -> usize {
@@ -445,17 +496,18 @@ impl Editor {
 
     fn indent(&mut self, r0: usize, r1: usize, out: bool) {
         self.snapshot();
+        let unit: Vec<char> = self.indent_unit.chars().collect();
         for r in r0..=r1.min(self.lines.len() - 1) {
             if out {
-                let n = self.lines[r]
-                    .iter()
-                    .take(4)
-                    .take_while(|c| **c == ' ')
-                    .count();
+                let n = if self.lines[r].first() == Some(&'\t') {
+                    1
+                } else {
+                    self.lines[r].iter().take(unit.len().max(1)).take_while(|c| **c == ' ').count()
+                };
                 self.lines[r].drain(..n);
             } else if !self.lines[r].is_empty() {
-                for _ in 0..4 {
-                    self.lines[r].insert(0, ' ');
+                for (i, c) in unit.iter().enumerate() {
+                    self.lines[r].insert(i, *c);
                 }
             }
         }
@@ -582,10 +634,7 @@ impl Editor {
         }
         match k {
             "enter" => {
-                let indent: String = self.lines[self.row]
-                    .iter()
-                    .take_while(|c| **c == ' ')
-                    .collect();
+                let indent: String = self.indent_of(self.row).into_iter().take(self.col).collect();
                 self.insert_text("\n");
                 self.insert_text(&indent);
             }
@@ -598,7 +647,10 @@ impl Editor {
                     self.lines[self.row].extend(next);
                 }
             }
-            "tab" => self.insert_text("    "),
+            "tab" => {
+                let unit = self.indent_unit.clone();
+                self.insert_text(&unit);
+            }
             "left" => self.col = self.col.saturating_sub(1),
             "right" => self.col += 1,
             "up" => self.row = self.row.saturating_sub(1),
@@ -632,16 +684,36 @@ impl Editor {
         match key.key.as_str() {
             "escape" => {
                 self.command.clear();
+                self.prompt = ':';
                 self.mode = Mode::Normal;
             }
             "backspace" => {
                 if self.command.pop().is_none() {
+                    self.prompt = ':';
                     self.mode = Mode::Normal;
                 }
             }
             "enter" => {
                 let cmd = std::mem::take(&mut self.command);
                 self.mode = Mode::Normal;
+                if self.prompt != ':' {
+                    let backward = self.prompt == '?';
+                    self.prompt = ':';
+                    let pattern = if cmd.is_empty() { self.search.as_ref().map(|s| s.0.clone()).unwrap_or_default() } else { cmd };
+                    if !pattern.is_empty() {
+                        self.search = Some((pattern.clone(), backward));
+                        if !self.find(&pattern, backward) {
+                            return Outcome::Command(format!("notfound {pattern}"));
+                        }
+                    }
+                    return Outcome::None;
+                }
+                if self.code {
+                    return match cmd.trim() {
+                        "clear" | "%d" => Outcome::None,
+                        other => Outcome::Command(other.to_owned()),
+                    };
+                }
                 return match cmd.trim() {
                     "w" | "send" | "wq" | "x" => Outcome::Send,
                     "q" | "q!" | "qa" => Outcome::Quit,
@@ -823,11 +895,7 @@ impl Editor {
             }
             "o" | "O" => {
                 self.snapshot();
-                let indent: Vec<char> = self.lines[self.row]
-                    .iter()
-                    .take_while(|c| **c == ' ')
-                    .copied()
-                    .collect();
+                let indent: Vec<char> = self.indent_of(self.row);
                 let at = if motion_key == "o" {
                     self.row + 1
                 } else {
@@ -927,11 +995,77 @@ impl Editor {
             }
             ":" => {
                 self.mode = Mode::Command;
+                self.prompt = ':';
                 self.command.clear();
+            }
+            "/" | "?" if self.code => {
+                self.mode = Mode::Command;
+                self.prompt = motion_key.chars().next().unwrap_or('/');
+                self.command.clear();
+            }
+            "n" | "N" if self.code => {
+                if let Some((pattern, backward)) = self.search.clone() {
+                    let back = backward != (motion_key == "N");
+                    for _ in 0..n {
+                        if !self.find(&pattern, back) {
+                            return Outcome::Command(format!("notfound {pattern}"));
+                        }
+                    }
+                }
+            }
+            "*" | "#" if self.code => {
+                let line = &self.lines[self.row];
+                let word = |c: &char| c.is_alphanumeric() || *c == '_';
+                if line.get(self.col).is_some_and(word) {
+                    let start = (0..=self.col).rev().take_while(|&i| word(&line[i])).last().unwrap_or(self.col);
+                    let end = (self.col..line.len()).take_while(|&i| word(&line[i])).last().unwrap_or(self.col) + 1;
+                    let w: String = line[start..end].iter().collect();
+                    let back = motion_key == "#";
+                    self.col = start;
+                    self.search = Some((w.clone(), back));
+                    self.find(&w, back);
+                }
+            }
+            "%" if self.code => {
+                if let Some(p) = self.matching_bracket() {
+                    self.row = p.0;
+                    self.col = p.1;
+                    self.want_col = p.1;
+                }
             }
             _ => {}
         }
         Outcome::None
+    }
+
+    /// The bracket matching the one at (or after, on this line) the cursor.
+    pub fn matching_bracket(&self) -> Option<(usize, usize)> {
+        let line = &self.lines[self.row];
+        let col = (self.col..line.len()).find(|&c| "()[]{}".contains(line[c]))?;
+        let open = line[col];
+        let (pair, fwd) = match open {
+            '(' => (')', true),
+            '[' => (']', true),
+            '{' => ('}', true),
+            ')' => ('(', false),
+            ']' => ('[', false),
+            _ => ('{', false),
+        };
+        let mut depth = 0i32;
+        let mut p = (self.row, col);
+        loop {
+            match self.char_at(p.0, p.1) {
+                Some(c) if c == open => depth += 1,
+                Some(c) if c == pair => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(p);
+                    }
+                }
+                _ => {}
+            }
+            p = if fwd { self.step_fwd(p)? } else { self.step_back(p)? };
+        }
     }
 
     fn visual_command(&mut self, k: &str) -> Outcome {
@@ -976,6 +1110,7 @@ impl Editor {
             }
             ":" => {
                 self.mode = Mode::Command;
+                self.prompt = ':';
                 self.command.clear();
             }
             _ => {}

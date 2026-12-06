@@ -152,6 +152,86 @@ const sidePanelTool = defineTool({
 	},
 });
 
+// ---------------------------------------------------------------------------------------------- the code editor
+
+/** A code editor tool's answer as tool output, or its error thrown. */
+async function codeOp(op: string, payload: Record<string, unknown>) {
+	const result = await canvas(op, payload);
+	if (!result?.ok) throw new Error(result?.error ?? `${op} failed`);
+	return { output: [{ type: "text" as const, text: result.summary ?? "Done." }] };
+}
+
+const codeOpenTool = defineTool({
+	name: "code_open",
+	description:
+		"Open a file in the code editor in the side panel, beside the notebook, where the human can read, edit (vim keys, " +
+		"highlighting, auto-indent) and draw on it with the pen. Give content to write the file first (for code you are " +
+		`writing for them; put new files in ${WORKSPACE}/code/ unless they named a place). line puts their cursor there. ` +
+		"It opens without taking the keyboard. Only one file is open at a time; opening another replaces it.",
+	parameters: Type.Object({
+		path: Type.String({ description: "absolute, or relative to the workspace" }),
+		content: Type.Optional(Type.String({ description: "write this to the file, then open it" })),
+		line: Type.Optional(Type.Number()),
+	}),
+	async execute(args) {
+		const path = args.path.startsWith("/") || args.path.startsWith("~") ? args.path : join(WORKSPACE, args.path);
+		return codeOp("code_open", { path, content: args.content, line: args.line });
+	},
+});
+
+const codeReadTool = defineTool({
+	name: "code_read",
+	description: "Read the file open in the code editor as it is right now (unsaved edits included), with line numbers as in its gutter.",
+	parameters: Type.Object({ start: Type.Optional(Type.Number()), end: Type.Optional(Type.Number()) }),
+	async execute(args) {
+		return codeOp("code_read", { start: args.start, end: args.end });
+	},
+});
+
+const codeEditTool = defineTool({
+	name: "code_edit",
+	description:
+		"Change the file open in the code editor: each edit replaces old (exact text, whitespace included, matching exactly " +
+		"once; give a few lines of context) with new. Applied live in front of the human as one change they can undo with u, " +
+		"flashed so they see it, and saved. An empty old appends to the end. Prefer this over the generic edit tool for the open file.",
+	parameters: Type.Object({
+		edits: Type.Array(Type.Object({ old: Type.String(), new: Type.String() })),
+	}),
+	async execute(args) {
+		return codeOp("code_edit", { edits: args.edits });
+	},
+});
+
+const MARK = Type.Object(
+	{
+		type: Type.String({ description: "highlight | underline | circle | box | bracket | arrow | note" }),
+		line: Type.Number({ description: "1-based, as in the gutter" }),
+		end_line: Type.Optional(Type.Number()),
+		col: Type.Optional(Type.Number({ description: "1-based first column; omit for the line's text" })),
+		end_col: Type.Optional(Type.Number({ description: "1-based last column, inclusive" })),
+		to: Type.Optional(Type.Array(Type.Number(), { description: "arrow: [line, col] it points to" })),
+		text: Type.Optional(Type.String({ description: "note: a few words, written to the right of the line" })),
+	},
+	{ additionalProperties: false },
+);
+
+const codeMarkTool = defineTool({
+	name: "code_mark",
+	description:
+		"Mark the code in the editor with your pen, by line and column, to point at what you are talking about: highlight " +
+		"(yellow band over a range of text), underline, circle (around a token or range), box (around lines), bracket (in " +
+		"the margin beside lines), arrow (from line/col to `to`), note (short handwritten words beside a line). The editor " +
+		"scrolls to show them. clear: true first rubs out your earlier marks. Use it while walking the human through code: " +
+		"mark, then explain, step by step.",
+	parameters: Type.Object({
+		marks: Type.Optional(Type.Array(MARK)),
+		clear: Type.Optional(Type.Boolean()),
+	}),
+	async execute(args) {
+		return codeOp("code_mark", { marks: args.marks ?? [], clear: args.clear ?? false });
+	},
+});
+
 // ---------------------------------------------------------------------------------------------- the human's browser
 
 /** `sketchpad browser …`: the human's own Chromium, through its extension, in background tabs. */
@@ -385,7 +465,8 @@ How you answer:
 - You may draw on their page (sketch with anchor 'page') to answer in place: circle, underline, point, label, or correct. Erase only when correcting or asked.
 - Mark a checkpoint when something worth returning to is settled.
 - Be concise and warm. Never use emojis.
-- You also have read/write/edit/bash tools in a scratch workspace (${WORKSPACE}); use them when running code or computing something actually helps.${SKILL_LIST}`;
+- You also have read/write/edit/bash tools in a scratch workspace (${WORKSPACE}); use them when running code or computing something actually helps.
+- Code editor: the side panel can hold one file in a real editor (code_open). Use it when code is the subject: the human wants to write, read, debug or be walked through code. While it is open, each of their messages tells you the file, their cursor and selection, the text when it changed, and where they drew on it (lines and columns, plus a picture). Point at code with code_mark rather than quoting it at length; change it with code_edit so they see the change happen. Short snippets that are just part of an answer still belong in your reply as fenced code.${SKILL_LIST}`;
 
 // ---------------------------------------------------------------------------------------------- the harness
 
@@ -411,6 +492,10 @@ async function main(): Promise<void> {
 				drawTool,
 				checkpointTool,
 				skillTool,
+				codeOpenTool,
+				codeReadTool,
+				codeEditTool,
+				codeMarkTool,
 				sidePanelTool,
 				browserSearchTool,
 				browserReadTool,
@@ -507,7 +592,7 @@ async function main(): Promise<void> {
 				}
 				case "tool_execution_start": {
 					const name = (event as { toolName?: string }).toolName ?? (event as { name?: string }).name ?? "tool";
-					if (name !== "sketch" && name !== "checkpoint") {
+					if (name !== "sketch" && name !== "checkpoint" && name !== "code_mark") {
 						const args = event.args as Record<string, unknown>;
 						emit({ type: "tool", name, summary: String(
 								args.command ??

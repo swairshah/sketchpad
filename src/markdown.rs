@@ -332,13 +332,13 @@ pub fn parse(source: &str) -> Vec<Block> {
 
 // ------------------------------------------------------------------ code
 
-fn syntaxes() -> &'static SyntaxSet {
+pub(crate) fn syntaxes() -> &'static SyntaxSet {
     static SET: OnceLock<SyntaxSet> = OnceLock::new();
     SET.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
 /// The highlighting for the paper you picked: InspiredGitHub on light, Ocean on dark.
-fn theme() -> &'static Theme {
+pub(crate) fn theme() -> &'static Theme {
     static THEMES: OnceLock<(Theme, Theme)> = OnceLock::new();
     let (light, dark) = THEMES.get_or_init(|| {
         let mut set = ThemeSet::load_defaults();

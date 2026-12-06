@@ -99,6 +99,11 @@ pub struct Notebook {
     /// 2: page ink/notes x is measured from the centre line (was window px).
     #[serde(default)]
     pub version: u32,
+    /// The file open in the side panel's code editor, and the others opened before it (their ink and place).
+    #[serde(default)]
+    pub code: Option<crate::code::Saved>,
+    #[serde(default)]
+    pub code_files: Vec<crate::code::Saved>,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -129,6 +134,7 @@ impl Notebook {
                     .collect::<Vec<_>>(),
                 _ => Vec::new(),
             }))
+            .chain(nb.code.iter().chain(nb.code_files.iter()).flat_map(|c| c.ink.iter()))
             .map(|s| s.id.max(s.origin))
             .max()
             .unwrap_or(0);
