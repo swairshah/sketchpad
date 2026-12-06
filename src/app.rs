@@ -140,6 +140,12 @@ const SIDE_HEAD: f32 = 42.0;
 /// Space above the first line of code.
 const CODE_TOP: f32 = 8.0;
 
+/// A question about part of the code (ctrl+l): what it's about, and those lines, numbered.
+struct CodeAsk {
+    label: String,
+    excerpt: String,
+}
+
 /// A finger on the code: drags scroll it, a tap moves the cursor.
 struct CodeTouch {
     start: (f32, f32),
@@ -369,6 +375,8 @@ pub struct Pad {
     /// A mouse drag is selecting code.
     code_drag: Option<(usize, usize)>,
     code_checked: Instant,
+    /// The next message asks about this part of the code.
+    code_ask: Option<CodeAsk>,
 }
 
 /// The agent's model when none was picked (keep in step with agent/notebook-agent.ts).
@@ -594,6 +602,7 @@ impl Pad {
             code_hover: None,
             code_drag: None,
             code_checked: Instant::now(),
+            code_ask: None,
         };
         if let Some(saved) = pad.nb.code.clone() {
             match code::Doc::restore(&saved) {
@@ -859,6 +868,9 @@ impl Pad {
             });
             return self.toast(format!("Text size {:.0}%", self.text_scale * 100.0));
         }
+        if key.ctrl && key.key == "l" {
+            return self.ask_about_code();
+        }
         let Some(doc) = self.code.as_mut() else { return };
         let outcome = doc.key(key);
         match outcome {
@@ -876,6 +888,40 @@ impl Pad {
         }
         self.code_reveal();
         self.touch();
+    }
+
+    /// ctrl+l: ask about the selection, or else the lines just drawn on, or else the cursor's line.
+    /// The composer takes the keyboard and the message goes out as a comment on those lines.
+    fn ask_about_code(&mut self) {
+        let Some(doc) = self.code.as_ref() else { return };
+        let e = &doc.editor;
+        let n = e.lines.len();
+        let fresh = doc.ink_changes();
+        let (r0, r1, what) = if let Some(((r0, c0), (r1, c1))) = e.selection() {
+            let what = if e.mode == Mode::Visual && r0 == r1 { format!("line {}, columns {}-{}", r0 + 1, c0 + 1, c1 + 1) } else { String::new() };
+            (r0, r1, what)
+        } else if !fresh.added.is_empty() {
+            let b = diff::bbox(fresh.added.iter().map(|&i| &doc.ink[i])).unwrap();
+            let l0 = ((b.y / code::LH).floor().max(0.0) as usize).min(n - 1);
+            let l1 = ((((b.y + b.h) / code::LH).ceil() as usize).max(l0 + 1) - 1).min(n - 1);
+            (l0, l1, format!("the lines they marked, {}-{}", l0 + 1, l1 + 1))
+        } else {
+            (e.row, e.row, String::new())
+        };
+        let what = if !what.is_empty() {
+            what
+        } else if r0 == r1 {
+            format!("line {}", r0 + 1)
+        } else {
+            format!("lines {}-{}", r0 + 1, r1 + 1)
+        };
+        self.code_ask = Some(CodeAsk { label: format!("{}, {what}", doc.name()), excerpt: doc.numbered(r0 + 1, r1 + 1) });
+        self.focus_side(false);
+        self.thread = None;
+        self.comment = None;
+        self.editor.mode = Mode::Insert;
+        self.follow = true;
+        self.scroll_target = Some(f32::MAX);
     }
 
     /// A `:` command in the code editor.
@@ -1509,7 +1555,14 @@ impl Pad {
             self.nb.draft.clear();
             return;
         }
-        if self.send(text, None) {
+        let quote = self.code_ask.as_ref().map(|a| (format!("{} (in the code editor)", a.label), a.excerpt.clone()));
+        if self.send(text, quote) {
+            // The question carries the lines: let go of the selection so the answer's marks show.
+            if self.code_ask.take().is_some() {
+                if let Some(doc) = self.code.as_mut().filter(|d| matches!(d.editor.mode, Mode::Visual | Mode::VisualLine)) {
+                    doc.editor.mode = Mode::Normal;
+                }
+            }
             self.editor.clear();
             self.nb.draft.clear();
         }
@@ -1598,7 +1651,8 @@ impl Pad {
     }
 
     /// Send a message (typed text, a comment on a passage, or just ink).
-    fn send(&mut self, text: String, quote: Option<String>) -> bool {
+    /// `quote` is (what it is, the passage) for a comment on a passage.
+    fn send(&mut self, text: String, quote: Option<(String, String)>) -> bool {
         let changes = self.ink_changes();
         let human_changes = changes.added.len() + changes.erased.len();
         let code_news = if self.side_open() { self.code.as_ref().map_or(0, |d| { let c = d.ink_changes(); c.added.len() + c.erased.len() }) } else { 0 };
@@ -1686,9 +1740,10 @@ impl Pad {
         } else {
             text.clone()
         };
-        if let Some(q) = &quote {
-            body = format!("<comment on=\"an earlier message in this thread\">\n<quote>\n{q}\n</quote>\n{body}\n</comment>");
+        if let Some((on, q)) = &quote {
+            body = format!("<comment on=\"{on}\">\n<quote>\n{q}\n</quote>\n{body}\n</comment>");
         }
+        let quote = quote.map(|(_, q)| q);
 
         // Captioned by a small model in a moment ("wrote \"draw something\"").
         let attachment = (human_changes > 0).then(|| String::new());
@@ -2662,7 +2717,7 @@ impl Pad {
                         self.thread = None;
                         self.sel_from = None;
                         self.editor.mode = Mode::Insert;
-                        self.send(text, Some(c.excerpt));
+                        self.send(text, Some(("an earlier message in this thread".into(), c.excerpt)));
                     }
                 }
                 vim::Outcome::Quit => self.comment = None,
@@ -2805,6 +2860,12 @@ impl Pad {
                 }
                 self.g_pressed = Some(Instant::now());
             }
+        }
+        // Esc in normal mode lets go of the code being asked about.
+        if self.code_ask.is_some() && ks.key == "escape" && self.editor.mode == Mode::Normal && self.editor.pending_keys().is_empty() {
+            self.code_ask = None;
+            cx.notify();
+            return;
         }
         match self.editor.handle(&key) {
             vim::Outcome::None => {}
@@ -4891,7 +4952,7 @@ impl Pad {
                         "Ln {}, Col {}   {}",
                         e.row + 1,
                         e.col + 1,
-                        if focused { "ctrl+enter ask · ctrl+w notebook" } else { "ctrl+w edit" }
+                        if focused { "ctrl+l ask about this · ctrl+w notebook" } else { "ctrl+w edit" }
                     )));
                 (head.into_any_element(), self.render_code(doc, g, focused, cx), foot.into_any_element())
             }
@@ -5539,12 +5600,27 @@ impl Pad {
         let text = text.child(probe(move |b| {
             m.borrow_mut().editor_origin = (f32::from(b.origin.x), f32::from(b.origin.y));
         }));
+        // Asking about part of the code: say which, above what's being typed.
+        let chip = self.code_ask.as_ref().map(|a| {
+            div()
+                .flex()
+                .items_center()
+                .gap(zp(8.0))
+                .mb(zp(6.0))
+                .pl(zp(10.0))
+                .border_l_2()
+                .border_color(rgb(p().accent))
+                .text_size(zp(13.0))
+                .text_color(rgb(p().muted))
+                .child(format!("about {}", a.label))
+                .child(div().text_size(zp(11.0)).text_color(rgb(p().faint)).child("esc to drop"))
+        });
         div()
             .flex()
             .gap(zp(12.0))
             .items_start()
             .child(Self::who("You", p().user).w(zp(EDITOR_GUTTER - 12.0)))
-            .child(text)
+            .child(div().flex_1().min_w_0().flex().flex_col().children(chip).child(text))
             .into_any_element()
     }
 }
