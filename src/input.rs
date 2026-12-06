@@ -16,8 +16,9 @@ pub enum InputEvent {
         in_range: bool,
         rubber: bool,
     },
-    /// Normalized positions of all fingers currently on the glass.
-    Touch(Vec<(f32, f32)>),
+    /// Normalized positions of all fingers currently on the glass, and whether any contact
+    /// looks like a palm (flagged so by the touchscreen, or too big for a fingertip).
+    Touch { contacts: Vec<(f32, f32)>, palm: bool },
     Error(String),
 }
 
@@ -131,9 +132,23 @@ fn touch_loop(sender: Sender<InputEvent>) {
         return;
     };
 
+    // Contact size in device units per mm (the touchscreen says; 0 when it doesn't).
+    let major_res = device
+        .get_absinfo()
+        .ok()
+        .and_then(|mut a| a.find(|(axis, _)| *axis == AbsoluteAxisCode::ABS_MT_TOUCH_MAJOR))
+        .map_or(0, |(_, info)| info.resolution());
+    let debug = std::env::var_os("SKETCHPAD_DEBUG").is_some();
+
     const SLOTS: usize = 16;
+    /// MT_TOOL_PALM: the touchscreen's own palm detection.
+    const MT_TOOL_PALM: i32 = 2;
+    /// Wider than this (mm) is not a fingertip.
+    const PALM_MM: f32 = 20.0;
     let mut active = [false; SLOTS];
     let mut pos = [(0i32, 0i32); SLOTS];
+    let mut tool = [0i32; SLOTS];
+    let mut major = [0i32; SLOTS];
     let mut slot = 0usize;
     loop {
         let Ok(events) = device.fetch_events() else {
@@ -145,8 +160,14 @@ fn touch_loop(sender: Sender<InputEvent>) {
                     slot = (v.max(0) as usize).min(SLOTS - 1)
                 }
                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_TRACKING_ID, v) => {
-                    active[slot] = v >= 0
+                    active[slot] = v >= 0;
+                    if v >= 0 {
+                        tool[slot] = 0;
+                        major[slot] = 0;
+                    }
                 }
+                EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_TOOL_TYPE, v) => tool[slot] = v,
+                EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_TOUCH_MAJOR, v) => major[slot] = v,
                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_POSITION_X, v) => {
                     pos[slot].0 = v
                 }
@@ -158,7 +179,19 @@ fn touch_loop(sender: Sender<InputEvent>) {
                         .filter(|&i| active[i])
                         .map(|i| (ax.norm(pos[i].0), ay.norm(pos[i].1)))
                         .collect();
-                    if sender.send(InputEvent::Touch(contacts)).is_err() {
+                    let palm = (0..SLOTS).filter(|&i| active[i]).any(|i| {
+                        tool[i] == MT_TOOL_PALM || (major_res > 0 && major[i] as f32 / major_res as f32 > PALM_MM)
+                    });
+                    if debug {
+                        let sizes: Vec<String> = (0..SLOTS)
+                            .filter(|&i| active[i])
+                            .map(|i| format!("{:.1}mm/t{}", major[i] as f32 / major_res.max(1) as f32, tool[i]))
+                            .collect();
+                        if !sizes.is_empty() {
+                            eprintln!("touch: {} palm={palm}", sizes.join(" "));
+                        }
+                    }
+                    if sender.send(InputEvent::Touch { contacts, palm }).is_err() {
                         return;
                     }
                 }

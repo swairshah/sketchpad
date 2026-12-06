@@ -437,6 +437,12 @@ pub struct Pad {
     voice: Voice,
     /// The transcript on its way back from voxtype.
     voice_rx: Option<Receiver<Result<String, String>>>,
+    /// Fingers draw too (otherwise, as with a pencil on an iPad, only the pen draws and fingers scroll).
+    finger_draw: bool,
+    /// The hand on the glass is a resting palm (it came down near the pen, or looks like one): ignored until it lifts.
+    touch_blocked: bool,
+    /// When the pen last left the glass's range (a palm lifting just after is still the hand).
+    pen_left_at: Option<Instant>,
 }
 
 /// The agent's model when none was picked (keep in step with agent/notebook-agent.ts).
@@ -449,15 +455,17 @@ enum ConfigRow {
     Font(theme::Role),
     Size,
     Model,
+    Fingers,
 }
 
-const CONFIG_ROWS: [ConfigRow; 6] = [
+const CONFIG_ROWS: [ConfigRow; 7] = [
     ConfigRow::Theme,
     ConfigRow::Font(theme::Role::Headings),
     ConfigRow::Font(theme::Role::Text),
     ConfigRow::Font(theme::Role::Code),
     ConfigRow::Size,
     ConfigRow::Model,
+    ConfigRow::Fingers,
 ];
 
 struct ConfigMenu {
@@ -670,6 +678,9 @@ impl Pad {
             send_long: false,
             voice: Voice::Idle,
             voice_rx: None,
+            finger_draw: settings.get("finger_draw").and_then(Value::as_bool).unwrap_or(false),
+            touch_blocked: false,
+            pen_left_at: None,
         };
         // The agent shows this notebook's conversation. A notebook from before each had its own uses the first one.
         if pad.nb.conversation.is_none() && !pad.nb.blocks.is_empty() {
@@ -2642,6 +2653,9 @@ impl Pad {
                 in_range,
                 rubber,
             } => {
+                if (self.pen_in_range || self.pen_down || self.code_pen) && !in_range && !touching {
+                    self.pen_left_at = Some(Instant::now());
+                }
                 if !self.takes_input() {
                     self.pen_hover = None;
                     self.pen_in_range = false;
@@ -2727,22 +2741,44 @@ impl Pad {
                 }
                 true
             }
-            InputEvent::Touch(contacts) => self.on_touch(contacts, cx),
+            InputEvent::Touch { contacts, palm } => self.on_touch(contacts, palm, cx),
         }
     }
 
     /// Touch: one finger draws on the paper (or taps a button, or drags the
     /// floating button); two fingers scroll. Ignored while the pen hovers,
     /// so a resting palm never draws.
-    fn on_touch(&mut self, contacts: Vec<(f32, f32)>, cx: &mut Context<Self>) -> bool {
+    fn on_touch(&mut self, contacts: Vec<(f32, f32)>, palm: bool, cx: &mut Context<Self>) -> bool {
         if self.config.is_some() {
             self.gesture = None;
             return false;
         }
-        if !self.takes_input() || self.pen_in_range || self.pen_down {
-            if let Some(g) = self.gesture.take() {
-                if g.inking {
-                    self.end();
+        // Palm rejection. A hand that touches while the pen is near (or just after it left), or that
+        // the touchscreen calls a palm, is ignored until every finger is off the glass.
+        if contacts.is_empty() && std::mem::take(&mut self.touch_blocked) {
+            return false;
+        }
+        let pen_near = self.pen_in_range
+            || self.pen_down
+            || self.code_pen
+            || self.pen_left_at.is_some_and(|t| t.elapsed() < Duration::from_millis(600));
+        if !contacts.is_empty() && (self.touch_blocked || pen_near || palm || !self.takes_input()) {
+            if !self.touch_blocked {
+                self.touch_blocked = true;
+                if let Some(g) = self.gesture.take() {
+                    // A finger stroke the pen (or a palm) interrupted was the hand: take it back.
+                    if g.inking {
+                        self.drawing = false;
+                        if self.erase_before.take().is_some() {
+                            self.erase_changed = false;
+                        } else {
+                            self.history.undo(&mut self.nb.ink);
+                        }
+                    }
+                    if self.send_press.is_some() && !self.pen_down {
+                        self.send_press = None;
+                        self.send_long = false;
+                    }
                 }
                 self.code_touch = None;
                 self.side_touch = false;
@@ -2785,7 +2821,7 @@ impl Pad {
                     self.notebooks = None;
                 }
                 let on_chrome = on_fab || self.is_chrome(first.0, first.1) || self.notebooks.is_some();
-                let inking = n == 1 && !on_chrome;
+                let inking = n == 1 && !on_chrome && self.finger_draw;
                 self.gesture = Some(Gesture {
                     start: Instant::now(),
                     start_pos: first,
@@ -2824,7 +2860,7 @@ impl Pad {
                 self.end();
                 return true;
             }
-            if g.max_contacts >= 2 && g.last_at.elapsed() < Duration::from_millis(80) && g.velocity.abs() > 250.0 {
+            if (g.max_contacts >= 2 || !self.finger_draw) && g.last_at.elapsed() < Duration::from_millis(80) && g.velocity.abs() > 250.0 {
                 self.momentum = g.velocity.clamp(-4000.0, 4000.0);
                 return true;
             }
@@ -2884,7 +2920,8 @@ impl Pad {
             }
             return true;
         }
-        if n >= 2 && dy.abs() > 0.0 {
+        // Two fingers scroll; one does too when only the pen draws.
+        if (n >= 2 || !self.finger_draw) && g.fab.is_none() && dy.abs() > 0.0 {
             let elapsed = g.last_at.elapsed().as_secs_f32().max(0.004);
             let v = -dy / self.zoom / elapsed;
             g.velocity = g.velocity * 0.6 + v * 0.4;
@@ -3578,6 +3615,10 @@ impl Pad {
             }
             "config" | "settings" | "set" | "font" | "fonts" | "theme" => self.config = Some(ConfigMenu { row: 0, picker: None }),
             "dark" => self.set_dark(true),
+            "fingers" => {
+                self.set_finger_draw(!self.finger_draw);
+                self.toast(if self.finger_draw { "Fingers draw too" } else { "Only the pen draws; fingers scroll" });
+            }
             "light" => self.set_dark(false),
             other => self.toast(format!("Not a command: :{other}  (try :w :q :new :list :auto :stop :inkclear :config :side :code :progress)")),
         }
@@ -3768,6 +3809,11 @@ impl Pad {
         save_setting("text_scale", json!(self.text_scale));
     }
 
+    fn set_finger_draw(&mut self, on: bool) {
+        self.finger_draw = on;
+        save_setting("finger_draw", json!(on));
+    }
+
     fn set_dark(&mut self, on: bool) {
         theme::set_dark(on);
         // Highlighted code keeps its token colors: parse it again for the new paper.
@@ -3891,6 +3937,7 @@ impl Pad {
     fn config_change(&mut self, row: ConfigRow, dir: i32, window: &mut Window) {
         match row {
             ConfigRow::Theme => self.set_dark(!theme::dark()),
+            ConfigRow::Fingers => self.set_finger_draw(!self.finger_draw),
             ConfigRow::Font(role) if dir == 0 => self.open_picker(PickKind::Font(role), window),
             ConfigRow::Font(role) => self.cycle_font(role, dir > 0, window),
             ConfigRow::Model if dir == 0 => self.open_picker(PickKind::Model, window),
@@ -3910,6 +3957,7 @@ impl Pad {
     fn config_reset(&mut self, row: ConfigRow) {
         match row {
             ConfigRow::Theme => self.set_dark(false),
+            ConfigRow::Fingers => self.set_finger_draw(false),
             ConfigRow::Font(role) => self.set_font(role, SharedString::new_static(role.default_family())),
             ConfigRow::Size => self.set_text_scale(1.0),
             ConfigRow::Model => self.set_model(DEFAULT_MODEL),
@@ -6316,6 +6364,7 @@ impl Pad {
                 let picked = i == config.row;
                 let (label, covers) = match row {
                     ConfigRow::Theme => ("Theme", None),
+                    ConfigRow::Fingers => ("Fingers", Some(if self.finger_draw { "draw, like the pen" } else { "scroll and tap; only the pen draws" })),
                     ConfigRow::Font(role) => (role.label(), Some(role.covers())),
                     ConfigRow::Size => ("Text size", None),
                     ConfigRow::Model => ("Model", Some("the agent's replies")),
@@ -6370,6 +6419,38 @@ impl Pad {
                             .bg(rgb(p().sunken))
                             .child(pill("Light", false))
                             .child(pill("Dark", true))
+                            .into_any_element()
+                    }
+                    ConfigRow::Fingers => {
+                        let pill = |text: &'static str, draw: bool| {
+                            let on = self.finger_draw == draw;
+                            div()
+                                .px(px(12.0))
+                                .py(px(4.0))
+                                .rounded_full()
+                                .text_size(px(13.0))
+                                .when(on, |d| d.bg(rgb(p().ink_dark)).text_color(rgb(p().paper)))
+                                .when(!on, |d| d.text_color(rgb(p().muted)))
+                                .child(text)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(c) = &mut this.config {
+                                            c.row = i;
+                                        }
+                                        this.set_finger_draw(draw);
+                                        cx.notify();
+                                    }),
+                                )
+                        };
+                        div()
+                            .flex()
+                            .p(px(3.0))
+                            .rounded_full()
+                            .bg(rgb(p().sunken))
+                            .child(pill("Scroll", false))
+                            .child(pill("Draw", true))
                             .into_any_element()
                     }
                     ConfigRow::Font(role) => {
