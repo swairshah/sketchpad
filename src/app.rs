@@ -3026,6 +3026,25 @@ impl Pad {
             cx.notify();
             return;
         }
+        // Omarchy sends Ctrl+V for both universal paste and Hex dictation.
+        if m.control && !m.alt && ks.key == "v" {
+            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()).filter(|s| !s.is_empty()) {
+                if let Some(comment) = self.comment.as_mut() {
+                    comment.editor.paste(&text);
+                    self.reveal_comment = true;
+                } else if self.editor.mode != Mode::Command {
+                    self.thread = None;
+                    self.sel_from = None;
+                    self.follow = true;
+                    self.editor.paste(&text);
+                    self.nb.draft = self.editor.text();
+                    self.touch();
+                    self.reveal_cursor();
+                }
+                cx.notify();
+            }
+            return;
+        }
         if m.control && !m.shift && ks.key == "z" {
             if let Some((at, block)) = self.removed.take() {
                 let at = at.min(self.nb.blocks.len());

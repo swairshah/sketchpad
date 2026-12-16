@@ -458,6 +458,26 @@ impl Editor {
         text.join("\n")
     }
 
+    /// Insert clipboard text literally, without interpreting newlines as Send.
+    pub fn paste(&mut self, text: &str) {
+        if text.is_empty() || self.mode == Mode::Command {
+            return;
+        }
+        self.snapshot();
+        if let Some((start, end)) = self.selection() {
+            self.delete_range(start, (end.0, end.1 + 1));
+        } else if self.mode == Mode::Normal {
+            self.col = (self.col + 1).min(self.line_len(self.row));
+        }
+        self.pending = None;
+        self.pending_g = false;
+        self.count.clear();
+        self.mode = Mode::Insert;
+        self.clamp();
+        self.insert_text(&text.replace("\r\n", "\n"));
+        self.want_col = self.col;
+    }
+
     fn insert_text(&mut self, text: &str) {
         for ch in text.chars() {
             if ch == '\n' {
@@ -1143,6 +1163,30 @@ mod tests {
             };
             e.handle(&key);
         }
+    }
+
+    #[test]
+    fn paste_is_literal_and_undoable() {
+        let mut e = Editor::new();
+        keys(&mut e, "ab");
+        e.col = 1;
+        e.paste("“hé”\r\n:q!");
+        assert_eq!(e.text(), "a“hé”\n:q!b");
+        assert_eq!((e.row, e.col), (1, 3));
+        keys(&mut e, "\x1bu");
+        assert_eq!(e.text(), "ab");
+    }
+
+    #[test]
+    fn paste_replaces_selection_and_resumes_typing() {
+        let mut e = Editor::new();
+        keys(&mut e, "abcd\x1bhvh");
+        e.paste("🎤");
+        keys(&mut e, "!");
+        assert_eq!(e.text(), "a🎤!d");
+        keys(&mut e, "\x1b$");
+        e.paste(" done");
+        assert_eq!(e.text(), "a🎤!d done");
     }
 
     #[test]
