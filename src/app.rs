@@ -4522,7 +4522,6 @@ fn editor_view(
     line_xs: &[Vec<f32>],
     show_cursor: bool,
     placeholder: &str,
-    id: &'static str,
 ) -> gpui::Div {
     let mode = editor.mode;
     let cv = cursor_row(rows, editor);
@@ -4563,11 +4562,7 @@ fn editor_view(
         } else {
             div().absolute().left(px(cx_)).top(zp(cy + 3.0)).w(px(cw)).h(zp(EDITOR_LH - 6.0)).rounded(zp(2.0)).bg(tint(p().accent, 0x55))
         };
-        text = text.child(cursor.with_animation(
-            id,
-            Animation::new(Duration::from_millis(1060)).repeat().with_easing(pulsating_between(0.0, 1.0)),
-            |el, t| el.opacity(if t < 0.55 { 1.0 } else { 0.25 }),
-        ));
+        text = text.child(cursor);
     }
     for &(li, start, end) in rows {
         let s: String = editor.lines[li][start..end].iter().collect();
@@ -4986,14 +4981,14 @@ impl Pad {
     }
 
     /// "You" / "Claude" as in syncpi's thread: a who label, then the body.
-    fn who(label: &str, color: u32) -> gpui::Div {
+    /// Your messages are marked with a blue dot (in line with their first line) rather than a name.
+    fn you() -> gpui::Div {
         div()
             .flex_none()
-            .text_size(zp(13.5))
-            .line_height(zp(24.0))
-            .font(weighted(sans(), FontWeight::SEMIBOLD))
-            .text_color(rgb(color))
-            .child(label.to_owned())
+            .h(zp(24.0))
+            .flex()
+            .items_center()
+            .child(div().w(zp(8.0)).h(zp(8.0)).rounded_full().bg(rgb(p().user)))
     }
 
     /// Every place the thread cursor can stop, in reading order.
@@ -5127,7 +5122,7 @@ impl Pad {
                             .line_clamp(3)
                             .child(c.excerpt.clone()),
                     )
-                    .child(editor_view(&c.editor, rows, xs, self.window_active, "Comment on this…", "comment-cursor"))
+                    .child(editor_view(&c.editor, rows, xs, self.window_active, "Comment on this…"))
                     .child(div().text_size(zp(11.5)).text_color(rgb(p().faint)).child("ctrl⏎ comments · esc twice cancels"))
     }
 
@@ -5316,7 +5311,7 @@ impl Pad {
                     .flex()
                     .gap(zp(12.0))
                     .items_start()
-                    .child(Self::who("You", p().user).w(zp(EDITOR_GUTTER - 12.0)))
+                    .child(Self::you().w(zp(EDITOR_GUTTER - 12.0)))
                     .child(body)
                     .into_any_element()
             }
@@ -5355,16 +5350,7 @@ impl Pad {
                                 prose = prose.child(self.anchored(a, el));
                             }
                             if streaming && pi + 1 == n_parts && self.msg_open {
-                                prose = prose.child(
-                                    div()
-                                        .text_color(rgb(p().accent))
-                                        .child("▍")
-                                        .with_animation(
-                                            ("caret", i),
-                                            Animation::new(Duration::from_millis(1000)).repeat().with_easing(pulsating_between(0.0, 1.0)),
-                                            |el, t| el.opacity(if t > 0.5 { 1.0 } else { 0.0 }),
-                                        ),
-                                );
+                                prose = prose.child(div().text_color(rgb(p().accent)).child("▍"));
                             }
                             content = content.child(prose);
                         }
@@ -5771,11 +5757,13 @@ impl Pad {
             .into_any_element(),
         };
         let right = 70.0;
-        let bottom = STATUS_H + 22.0;
+        // Level with the floating pencil button (where it rests by default if it was dragged up top).
+        let fab = self.layout().fab;
+        let cy = if fab.y + fab.h / 2.0 > h / 2.0 { fab.y + fab.h / 2.0 } else { h - STATUS_H - 52.0 };
         let mut el = div()
             .absolute()
             .left(px(0.0))
-            .top(px(h - bottom - SIZE))
+            .top(px(cy - SIZE / 2.0))
             .w(px(w - right))
             .h(px(SIZE))
             .flex()
@@ -6246,11 +6234,7 @@ impl Pad {
             } else {
                 div().absolute().left(px(x)).top(px(y + 2.0)).w(px(w)).h(px(lh - 4.0)).rounded(px(2.0)).bg(tint(p().accent, 0x60))
             };
-            body = body.child(cursor.with_animation(
-                "code-cursor",
-                Animation::new(Duration::from_millis(1060)).repeat().with_easing(pulsating_between(0.0, 1.0)),
-                |el, t| el.opacity(if t < 0.55 { 1.0 } else { 0.3 }),
-            ));
+            body = body.child(cursor);
         }
         // The agent's notes beside the code.
         for note in &doc.notes {
@@ -6703,8 +6687,8 @@ impl Pad {
         self.rows = rows;
         self.line_xs = line_xs;
         let show = self.window_active && !self.side_focused() && self.thread.is_none() && self.comment.is_none() && self.term_focus.is_none();
-        let placeholder = if self.nb.blocks.is_empty() { "Think out loud. Draw anywhere." } else { "Reply…" };
-        let text = editor_view(&self.editor, &self.rows, &self.line_xs, show, placeholder, "cursor");
+        let placeholder = if self.nb.blocks.is_empty() { "Think out loud. Draw anywhere." } else { "" };
+        let text = editor_view(&self.editor, &self.rows, &self.line_xs, show, placeholder);
         let m = self.measured.clone();
         let text = text.child(probe(move |b| {
             m.borrow_mut().editor_origin = (f32::from(b.origin.x), f32::from(b.origin.y));
@@ -6728,7 +6712,7 @@ impl Pad {
             .flex()
             .gap(zp(12.0))
             .items_start()
-            .child(Self::who("You", p().user).w(zp(EDITOR_GUTTER - 12.0)))
+            .child(Self::you().w(zp(EDITOR_GUTTER - 12.0)))
             .child(div().flex_1().min_w_0().flex().flex_col().children(chip).child(text))
             .into_any_element()
     }
