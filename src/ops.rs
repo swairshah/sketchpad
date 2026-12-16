@@ -65,7 +65,7 @@ pub struct Shape {
     tool: Option<String>,
 }
 
-/// Text placed on the page (document px, top-left), optionally signed by Clawd.
+/// Text placed on the page (document px, top-left).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Note {
     pub text: String,

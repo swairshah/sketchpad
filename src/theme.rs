@@ -42,8 +42,6 @@ pub struct Palette {
     pub icon: u32,
     /// The floating button.
     pub fab: u32,
-    pub pi_bg: u32,
-    pub pi_bg_listen: u32,
     pub error: u32,
     pub ok: u32,
     /// The terminal's 16 ANSI colors.
@@ -74,8 +72,6 @@ pub const LIGHT: Palette = Palette {
     divider: 0xe3dbcb,
     icon: 0x5b5348,
     fab: 0x2a2722,
-    pi_bg: 0xf1e9db,
-    pi_bg_listen: 0xf6dccf,
     error: 0xb3412e,
     ok: 0x5c9a6b,
     ansi: [
@@ -109,8 +105,6 @@ pub const DARK: Palette = Palette {
     divider: 0x3d3831,
     icon: 0xc2baab,
     fab: 0xa8a092,
-    pi_bg: 0x34302a,
-    pi_bg_listen: 0x4a3229,
     error: 0xe0705c,
     ok: 0x7dbb8b,
     ansi: [

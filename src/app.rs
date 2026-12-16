@@ -139,6 +139,7 @@ impl CodeGeom {
 const SIDE_HEAD: f32 = 42.0;
 /// Width of the notebook list on the left.
 const NOTEBOOKS_W: f32 = 360.0;
+const NOTEBOOKS_BUTTON: Rect = Rect::new(14.0, 12.0, 34.0, 34.0);
 /// Space above the first line of code.
 const CODE_TOP: f32 = 8.0;
 
@@ -342,7 +343,7 @@ pub struct Pad {
     /// x of every char boundary, per editor line.
     line_xs: Vec<Vec<f32>>,
 
-    tray_open: bool,
+    tray_opened: Option<Instant>,
     fab: (f32, f32),
     fab_press: Option<FabPress>,
     mouse: Option<(f32, f32)>,
@@ -351,7 +352,6 @@ pub struct Pad {
     rubber: bool,
     pen_down: bool,
     pen_on_chrome: bool,
-    pi_press: Option<Instant>,
     gesture: Option<Gesture>,
     last_action: Option<(Action, Instant)>,
     g_pressed: Option<Instant>,
@@ -405,6 +405,7 @@ pub struct Pad {
     last_export: Option<((f32, f32), f32)>,
     md_cache: RefCell<HashMap<u64, Rc<Vec<Md>>>>,
     save_at: Option<Instant>,
+    show_messages: bool,
     toast: Option<(String, Instant)>,
     launched_by_cli: bool,
     /// The `:config` menu, while it is open.
@@ -456,9 +457,10 @@ enum ConfigRow {
     Size,
     Model,
     Fingers,
+    Messages,
 }
 
-const CONFIG_ROWS: [ConfigRow; 7] = [
+const CONFIG_ROWS: [ConfigRow; 8] = [
     ConfigRow::Theme,
     ConfigRow::Font(theme::Role::Headings),
     ConfigRow::Font(theme::Role::Text),
@@ -466,6 +468,7 @@ const CONFIG_ROWS: [ConfigRow; 7] = [
     ConfigRow::Size,
     ConfigRow::Model,
     ConfigRow::Fingers,
+    ConfigRow::Messages,
 ];
 
 struct ConfigMenu {
@@ -609,7 +612,7 @@ impl Pad {
             measured: Rc::new(RefCell::new(Measured::default())),
             rows: Vec::new(),
             line_xs: Vec::new(),
-            tray_open: false,
+            tray_opened: None,
             fab,
             fab_press: None,
             mouse: None,
@@ -618,7 +621,6 @@ impl Pad {
             rubber: false,
             pen_down: false,
             pen_on_chrome: false,
-            pi_press: None,
             gesture: None,
             last_action: None,
             g_pressed: None,
@@ -659,6 +661,7 @@ impl Pad {
             last_export: None,
             md_cache: RefCell::new(HashMap::new()),
             save_at: None,
+            show_messages: settings.get("show_messages").and_then(Value::as_bool).unwrap_or(true),
             toast: None,
             launched_by_cli,
             config: None,
@@ -712,10 +715,18 @@ impl Pad {
 
     // ------------------------------------------------------------ helpers
 
+    fn toggle_tray(&mut self) {
+        self.tray_opened = self.tray_opened.is_none().then(Instant::now);
+    }
+
+    fn tray_progress(&self) -> f32 {
+        self.tray_opened.map_or(0.0, |at| (at.elapsed().as_secs_f32() / 0.34).min(1.0))
+    }
+
     fn layout(&self) -> Layout {
         let (w, h) = self.viewport;
         let fab = if self.fab.0 == f32::MAX { (52.0, h - STATUS_H - 52.0) } else { self.fab };
-        Layout::new(w, h - STATUS_H, fab, self.tray_open)
+        Layout::new(w, h - STATUS_H, fab, self.tray_opened.is_some())
     }
 
     /// Left edge of the text column (document x is measured from the centre line).
@@ -1271,7 +1282,15 @@ impl Pad {
     }
 
     fn toast(&mut self, text: impl Into<String>) {
-        self.toast = Some((text.into(), Instant::now()));
+        if self.show_messages {
+            self.toast = Some((text.into(), Instant::now()));
+        }
+    }
+
+    fn set_show_messages(&mut self, on: bool) {
+        self.show_messages = on;
+        self.toast = None;
+        save_setting("show_messages", json!(on));
     }
 
     fn touch(&mut self) {
@@ -1363,11 +1382,18 @@ impl Pad {
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Action> {
-        self.layout().hit(x, y).or_else(|| {
+        let layout = self.layout();
+        if layout.is_chrome(x, y) {
+            if layout.fab.contains(x, y) || layout.revealed_tray(self.tray_progress()).is_some_and(|r| r.contains(x, y)) {
+                return layout.hit(x, y);
+            }
+            return None;
+        }
+        {
             let m = self.measured.borrow();
             // The smallest target under the point: a button inside a row wins over the row.
             m.hits.iter().filter(|(r, _)| r.contains(x, y)).min_by(|a, b| (a.0.w * a.0.h).total_cmp(&(b.0.w * b.0.h))).map(|(_, a)| *a)
-        }).or_else(|| self.rail_hit(x, y))
+        }.or_else(|| self.rail_hit(x, y))
     }
 
     fn is_chrome(&self, x: f32, y: f32) -> bool {
@@ -1517,7 +1543,6 @@ impl Pad {
         }
         self.last_action = Some((action, Instant::now()));
         match action {
-            Action::Pi => self.pi_press = Some(Instant::now()),
             Action::SendButton => {
                 self.send_press = Some(Instant::now());
                 self.send_long = false;
@@ -1552,11 +1577,8 @@ impl Pad {
             if p.moved {
                 save_setting("fab", json!([self.fab.0, self.fab.1]));
             } else {
-                self.tray_open = !self.tray_open;
+                self.toggle_tray();
             }
-        }
-        if let Some(at) = self.pi_press.take() {
-            self.pi_tap(at.elapsed());
         }
         if self.send_press.take().is_some() && !std::mem::take(&mut self.send_long) {
             self.send_tap();
@@ -1586,6 +1608,7 @@ impl Pad {
         match out {
             Ok(o) if o.status.success() => {
                 self.voice = Voice::Recording(Instant::now());
+                crate::recording_cue::play();
                 self.toast("Listening… tap the button to stop");
             }
             Ok(o) => {
@@ -1643,18 +1666,14 @@ impl Pad {
         self.touch();
     }
 
-    fn pi_tap(&mut self, held: Duration) {
-        if held >= Duration::from_millis(550) {
-            self.listen = !self.listen;
-            save_setting("auto_reply", json!(self.listen));
-            self.toast(if self.listen {
-                "Pauses in your handwriting will be read"
-            } else {
-                "Only replies when you send"
-            });
+    fn toggle_auto_reply(&mut self) {
+        self.listen = !self.listen;
+        save_setting("auto_reply", json!(self.listen));
+        self.toast(if self.listen {
+            "Pauses in your handwriting will be read"
         } else {
-            self.send_message();
-        }
+            "Only replies when you send"
+        });
     }
 
     /// The human's answer to the confirm card.
@@ -1699,10 +1718,9 @@ impl Pad {
                 self.editor.mode = Mode::Insert;
                 self.follow = true;
                 self.scroll_target = Some(f32::MAX);
-                self.tray_open = false;
+                self.tray_opened = None;
             }
-            Action::Pi => self.pi_tap(Duration::ZERO),
-            Action::ToggleTray => self.tray_open = !self.tray_open,
+            Action::ToggleTray => self.toggle_tray(),
             Action::Send => self.send_figure(cx),
             Action::Skip => self.finish_figure(json!({"status": "skipped"}), "Skipped", cx),
             Action::Allow => self.decide(true),
@@ -2868,7 +2886,7 @@ impl Pad {
                 if g.moved > 8.0 {
                     save_setting("fab", json!([self.fab.0, self.fab.1]));
                 } else {
-                    self.tray_open = !self.tray_open;
+                    self.toggle_tray();
                 }
                 return true;
             }
@@ -2876,8 +2894,6 @@ impl Pad {
                 if let Some(action) = self.hit(g.start_pos.0, g.start_pos.1) {
                     if action == Action::SendButton {
                         self.release();
-                    } else if action == Action::Pi {
-                        self.pi_tap(g.start.elapsed());
                     } else if g.start.elapsed() < Duration::from_millis(700) {
                         self.press(action, g.start_pos, cx);
                         self.release();
@@ -3592,7 +3608,7 @@ impl Pad {
 
     fn ex_command(&mut self, cmd: &str, _window: &mut Window) {
         match cmd {
-            "auto" | "listen" => self.pi_tap(Duration::from_secs(1)),
+            "auto" | "listen" => self.toggle_auto_reply(),
             "stop" | "abort" => {
                 let _ = self.agent.send(ToAgent::Abort);
                 self.toast("Stopped");
@@ -3937,6 +3953,7 @@ impl Pad {
     fn config_change(&mut self, row: ConfigRow, dir: i32, window: &mut Window) {
         match row {
             ConfigRow::Theme => self.set_dark(!theme::dark()),
+            ConfigRow::Messages => self.set_show_messages(!self.show_messages),
             ConfigRow::Fingers => self.set_finger_draw(!self.finger_draw),
             ConfigRow::Font(role) if dir == 0 => self.open_picker(PickKind::Font(role), window),
             ConfigRow::Font(role) => self.cycle_font(role, dir > 0, window),
@@ -3957,6 +3974,7 @@ impl Pad {
     fn config_reset(&mut self, row: ConfigRow) {
         match row {
             ConfigRow::Theme => self.set_dark(false),
+            ConfigRow::Messages => self.set_show_messages(true),
             ConfigRow::Fingers => self.set_finger_draw(false),
             ConfigRow::Font(role) => self.set_font(role, SharedString::new_static(role.default_family())),
             ConfigRow::Size => self.set_text_scale(1.0),
@@ -4380,19 +4398,6 @@ fn screen_rect(b: Bounds<Pixels>) -> Rect {
         f32::from(b.origin.y),
         f32::from(b.size.width),
         f32::from(b.size.height),
-    )
-}
-
-fn clawd(pixel: f32, w: f32, h: f32) -> impl IntoElement {
-    div().flex_none().w(zp(w)).h(zp(h)).child(
-        canvas(
-            |_, _, _| {},
-            move |b, _, window, _| {
-                let c = b.center();
-                ui::paint_clawd(window, f32::from(c.x), f32::from(c.y), pixel * zoom(), 1.0)
-            },
-        )
-        .size_full(),
     )
 }
 
@@ -4898,26 +4903,18 @@ fn paint_strokes(window: &mut Window, strokes: &[&Stroke], dx: f32, dy: f32, sca
 type Painted = (std::rc::Rc<Vec<(f32, f32)>>, u32, f32);
 
 fn note_el(note: &Note, x: f32, y: f32) -> AnyElement {
-    let mut el = div()
+    div()
         .absolute()
         .left(px(x))
         .top(px(y))
         .max_w(zp(if note.badge { 320.0 } else { 460.0 }))
-        .flex()
-        .gap_2();
-    if note.badge {
-        el = el.child(div().mt(zp(5.0)).child(clawd(1.7, 22.0, 16.0)));
-    }
-    el.child(
-        div()
-            .font_family(serif())
-            .italic()
-            .text_size(zp(note.size))
-            .line_height(zp(note.size * 1.3))
-            .text_color(rgb(note.color))
-            .child(note.text.clone()),
-    )
-    .into_any_element()
+        .font_family(serif())
+        .italic()
+        .text_size(zp(note.size))
+        .line_height(zp(note.size * 1.3))
+        .text_color(rgb(note.color))
+        .child(note.text.clone())
+        .into_any_element()
 }
 
 impl Pad {
@@ -5407,7 +5404,7 @@ impl Pad {
                     .flex()
                     .gap(zp(12.0))
                     .items_start()
-                    .child(div().w(zp(EDITOR_GUTTER - 12.0)).pt(zp(3.0)).child(clawd(2.0, 30.0, 18.0)))
+                    .child(div().w(zp(EDITOR_GUTTER - 12.0)).flex_none())
                     .child(content)
                     .into_any_element()
             }
@@ -5720,7 +5717,7 @@ impl Pad {
 
     /// The send button, bottom right: tap sends; hold to dictate; while recording, a tap stops.
     fn render_send_button(&self, w: f32, h: f32) -> AnyElement {
-        const SIZE: f32 = 46.0;
+        const SIZE: f32 = ui::FAB;
         let m = self.measured.clone();
         let ready = !self.editor.is_empty() || !self.ink_changes().is_empty();
         let (bg, label): (u32, Option<String>) = match self.voice {
@@ -5729,8 +5726,7 @@ impl Pad {
                 (0xd33f3f, Some(format!("{}:{:02}  tap to stop", s / 60, s % 60)))
             }
             Voice::Transcribing => (p().muted, Some("transcribing…".to_owned())),
-            Voice::Idle if ready => (p().terra, None),
-            Voice::Idle => (p().ink_dark, None),
+            Voice::Idle => (p().fab, None),
         };
         let held = self.send_press.is_some() && !self.send_long;
         let icon: AnyElement = match self.voice {
@@ -5747,7 +5743,13 @@ impl Pad {
                 .child("…")
                 .with_animation("tx", Animation::new(Duration::from_millis(900)).repeat().with_easing(pulsating_between(0.3, 1.0)), |el, t| el.opacity(t))
                 .into_any_element(),
-            Voice::Idle => div().text_size(px(20.0)).text_color(rgb(p().paper)).child("↑").into_any_element(),
+            Voice::Idle => canvas(
+                |_, _, _| {},
+                |b, _, window, _| ui::paint_send(window, b),
+            )
+            .size_full()
+            .opacity(if ready { 1.0 } else { 0.76 })
+            .into_any_element(),
         };
         let right = 70.0;
         let bottom = STATUS_H + 22.0;
@@ -5785,7 +5787,7 @@ impl Pad {
                 .items_center()
                 .justify_center()
                 .bg(rgb(bg))
-                .shadow_md()
+                .shadow_lg()
                 .cursor_pointer()
                 .when(held, |d| d.opacity(0.8))
                 .child(icon)
@@ -5798,13 +5800,8 @@ impl Pad {
     fn render_notebooks_button(&self) -> AnyElement {
         let m = self.measured.clone();
         let line = || div().w(px(14.0)).h(px(1.6)).rounded(px(1.0)).bg(rgb(p().muted));
-        div()
+        abs(NOTEBOOKS_BUTTON)
             .id("notebooks-button")
-            .absolute()
-            .left(px(14.0))
-            .top(px(12.0))
-            .w(px(34.0))
-            .h(px(34.0))
             .rounded(px(10.0))
             .flex()
             .flex_col()
@@ -6364,6 +6361,7 @@ impl Pad {
                 let picked = i == config.row;
                 let (label, covers) = match row {
                     ConfigRow::Theme => ("Theme", None),
+                    ConfigRow::Messages => ("Top messages", Some("temporary notices and errors")),
                     ConfigRow::Fingers => ("Fingers", Some(if self.finger_draw { "draw, like the pen" } else { "scroll and tap; only the pen draws" })),
                     ConfigRow::Font(role) => (role.label(), Some(role.covers())),
                     ConfigRow::Size => ("Text size", None),
@@ -6421,9 +6419,15 @@ impl Pad {
                             .child(pill("Dark", true))
                             .into_any_element()
                     }
-                    ConfigRow::Fingers => {
-                        let pill = |text: &'static str, draw: bool| {
-                            let on = self.finger_draw == draw;
+                    ConfigRow::Fingers | ConfigRow::Messages => {
+                        let messages = row == ConfigRow::Messages;
+                        let (off_label, on_label, current) = if messages {
+                            ("Off", "On", self.show_messages)
+                        } else {
+                            ("Scroll", "Draw", self.finger_draw)
+                        };
+                        let pill = |text: &'static str, enabled: bool| {
+                            let on = current == enabled;
                             div()
                                 .px(px(12.0))
                                 .py(px(4.0))
@@ -6439,7 +6443,11 @@ impl Pad {
                                         if let Some(c) = &mut this.config {
                                             c.row = i;
                                         }
-                                        this.set_finger_draw(draw);
+                                        if messages {
+                                            this.set_show_messages(enabled);
+                                        } else {
+                                            this.set_finger_draw(enabled);
+                                        }
                                         cx.notify();
                                     }),
                                 )
@@ -6449,8 +6457,8 @@ impl Pad {
                             .p(px(3.0))
                             .rounded_full()
                             .bg(rgb(p().sunken))
-                            .child(pill("Scroll", false))
-                            .child(pill("Draw", true))
+                            .child(pill(off_label, false))
+                            .child(pill(on_label, true))
                             .into_any_element()
                     }
                     ConfigRow::Font(role) => {
@@ -7003,8 +7011,13 @@ impl Render for Pad {
         }
 
         // ---- the tray (hidden until the floating button opens it)
-        if let Some(tray) = layout.tray {
+        let progress = self.tray_progress();
+        if let Some(tray) = layout.revealed_tray(progress) {
+            if progress < 1.0 {
+                window.request_animation_frame();
+            }
             let mut tray_el = abs(tray)
+                .opacity((progress * 5.0).min(1.0))
                 .bg(rgb(p().tray))
                 .rounded(px(26.0))
                 .border_1()
@@ -7012,11 +7025,20 @@ impl Render for Pad {
                 .shadow_lg()
                 .overflow_hidden();
             for (rect, action) in &layout.buttons {
+                if !rect.overlaps(tray) {
+                    continue;
+                }
                 let r = rect.relative_to(tray);
+                // Stagger by distance from the button; ease past the resting position once.
+                let dx = rect.x + rect.w / 2.0 - layout.fab.x - ui::FAB / 2.0;
+                let dy = rect.y + rect.h / 2.0 - layout.fab.y - ui::FAB / 2.0;
+                let delay = (dx.hypot(dy) / 1800.0).min(0.5);
+                let t = ((progress - delay) * 2.0).clamp(0.0, 1.0) - 1.0;
+                let pop = 1.0 + t * t * (2.5 * t + 1.5);
                 match *action {
                     Action::Tool(tool) => {
                         let raised = tool == self.effective_tool();
-                        let lift = if raised { 4.0 } else { 22.0 };
+                        let lift = (if raised { 4.0 } else { 22.0 }) + 32.0 * (1.0 - pop);
                         let dock = layout.dock;
                         let len = 110.0;
                         let (left, top, cw, ch) = match dock {
@@ -7041,7 +7063,7 @@ impl Render for Pad {
                     }
                     Action::Color(i) => {
                         let selected = i == self.color && self.tool != Tool::Eraser;
-                        let d = if selected { 36.0 } else { 28.0 };
+                        let d = (if selected { 36.0 } else { 28.0 }) * pop;
                         let mut swatch = div().size(px(d)).rounded_full().bg(rgb(theme::ink(COLORS[i])));
                         if selected {
                             swatch = swatch.border_3().border_color(rgb(0xffffff)).shadow_md();
@@ -7064,43 +7086,6 @@ impl Render for Pad {
                             canvas(|_, _, _| {}, |bounds, _, window, _| ui::paint_keyboard(window, bounds)).size_full(),
                         ));
                     }
-                    Action::Pi => {
-                        let bg = if self.listen { p().pi_bg_listen } else { p().pi_bg };
-                        let ready = self.model.is_some();
-                        let mascot = div().size(px(52.0)).child(
-                            canvas(
-                                |_, _, _| {},
-                                move |b, _, window, _| {
-                                    let c = b.center();
-                                    ui::paint_clawd(window, f32::from(c.x), f32::from(c.y), 3.4, if ready { 1.0 } else { 0.45 })
-                                },
-                            )
-                            .size_full(),
-                        );
-                        let mascot = if self.agent_busy {
-                            mascot
-                                .with_animation(
-                                    "clawd-busy",
-                                    Animation::new(Duration::from_millis(700)).repeat().with_easing(pulsating_between(0.0, 1.0)),
-                                    |el, t| el.mt(px(-5.0 * t)),
-                                )
-                                .into_any_element()
-                        } else {
-                            mascot.into_any_element()
-                        };
-                        let mut disc = div()
-                            .size(px(58.0))
-                            .rounded_full()
-                            .bg(rgb(bg))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(mascot);
-                        if self.listen {
-                            disc = disc.border_2().border_color(rgb(ui::CLAWD_ORANGE));
-                        }
-                        tray_el = tray_el.child(abs(r).flex().items_center().justify_center().child(disc));
-                    }
                     _ => {}
                 }
             }
@@ -7113,11 +7098,9 @@ impl Render for Pad {
         // ---- the floating button
         {
             let fab = layout.fab;
-            let open = self.tray_open;
+            let open = self.tray_opened.is_some();
             let dragging = self.fab_press.as_ref().is_some_and(|p| p.moved)
                 || self.gesture.as_ref().is_some_and(|g| g.fab.is_some() && g.moved > 8.0);
-            // The pencil's tip shows the ink as stored: charcoal stays dark on the pale dark-mode button.
-            let lead = if theme::dark() { COLORS[self.color] } else { ink_color };
             root = root.child(
                 abs(fab)
                     .rounded_full()
@@ -7128,29 +7111,7 @@ impl Render for Pad {
                         canvas(
                             |_, _, _| {},
                             move |b, _, window, _| {
-                                let c = b.center();
-                                let (cx_, cy) = (f32::from(c.x), f32::from(c.y));
-                                if open {
-                                    for s in [-1.0f32, 1.0] {
-                                        let pts = [
-                                            (cx_ - 8.0, cy - 8.0 * s - 1.2),
-                                            (cx_ - 8.0, cy - 8.0 * s + 1.2),
-                                            (cx_ + 8.0, cy + 8.0 * s + 1.2),
-                                            (cx_ + 8.0, cy + 8.0 * s - 1.2),
-                                        ];
-                                        ui::paint_polygon(window, &pts, p().paper, 1.0);
-                                    }
-                                } else {
-                                    // A pencil, tipped with the current ink.
-                                    let (dx, dy) = (0.7071f32, -0.7071f32);
-                                    let (nx, ny) = (-dy, dx);
-                                    let tip = (cx_ - 10.0 * dx, cy - 10.0 * dy);
-                                    let at = |t: f32, s: f32| (tip.0 + dx * t + nx * s, tip.1 + dy * t + ny * s);
-                                    ui::paint_polygon(window, &[at(7.0, -3.4), at(22.0, -3.4), at(22.0, 3.4), at(7.0, 3.4)], 0xf2c14e, 1.0);
-                                    ui::paint_polygon(window, &[at(0.0, 0.0), at(7.0, -3.4), at(7.0, 3.4)], 0xeed6ad, 1.0);
-                                    ui::paint_polygon(window, &[at(0.0, 0.0), at(3.0, -1.5), at(3.0, 1.5)], lead, 1.0);
-                                    ui::paint_polygon(window, &[at(22.0, -3.4), at(25.0, -3.4), at(25.0, 3.4), at(22.0, 3.4)], 0xef9d9d, 1.0);
-                                }
+                                ui::paint_tool_button(window, b, open);
                             },
                         )
                         .size_full(),
@@ -7183,7 +7144,10 @@ impl Render for Pad {
 
         // ---- the notebooks: a button at the top left, and the list when open
         root = root.child(self.render_send_button(w, h));
-        root = root.child(self.render_notebooks_button());
+        // Omit the hit probe too, including while the tray is unfolding.
+        if !layout.tray.is_some_and(|r| r.overlaps(NOTEBOOKS_BUTTON)) {
+            root = root.child(self.render_notebooks_button());
+        }
         if self.notebooks.is_some() {
             root = root.child(self.render_notebooks(h, cx));
         }
@@ -7225,6 +7189,20 @@ impl Render for Pad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_covers_menu_only_when_open_on_the_left() {
+        let left = Layout::new(1024., 768., (52., 716.), true);
+        assert!(left.tray.unwrap().overlaps(NOTEBOOKS_BUTTON));
+        assert_eq!(left.revealed_tray(1.), left.tray);
+        let start = left.revealed_tray(0.).unwrap();
+        let end = left.tray.unwrap();
+        assert!(start.h < end.h);
+        assert!((start.y + start.h - end.y - end.h).abs() < 0.001);
+        let right = Layout::new(1024., 768., (972., 716.), true);
+        assert!(!right.tray.unwrap().overlaps(NOTEBOOKS_BUTTON));
+        assert!(Layout::new(1024., 768., (52., 716.), false).revealed_tray(1.).is_none());
+    }
 
     #[test]
     fn word_motions() {

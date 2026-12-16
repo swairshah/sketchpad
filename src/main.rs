@@ -12,6 +12,7 @@ mod input;
 mod ipc;
 mod markdown;
 mod notebook;
+mod recording_cue;
 mod terminal;
 mod theme;
 mod ops;

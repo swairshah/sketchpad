@@ -64,7 +64,7 @@ human can undo your whole turn with one undo.
 - After drawing, `sketchpad snapshot` and look; erase and redraw anything misplaced.
 - `erase`: rectangles; rubs out ALL ink inside (the human's too) — only when
   correcting or asked.
-- `notes`: `[{"text","x","y"}]` short margin notes signed with the Claude mascot.
+- `notes`: `[{"text","x","y"}]` short margin notes.
 - No emojis — they are stripped.
 
 A good loop: `snapshot` → look at the PNG → `draw` your contribution →

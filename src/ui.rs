@@ -30,12 +30,17 @@ pub struct Rect {
 }
 
 impl Rect {
-    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
         Self { x, y, w, h }
     }
 
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
+    }
+
+    pub fn overlaps(self, other: Rect) -> bool {
+        self.x < other.x + other.w && other.x < self.x + self.w
+            && self.y < other.y + other.h && other.y < self.y + self.h
     }
 
     pub fn relative_to(&self, origin: Rect) -> Rect {
@@ -82,8 +87,6 @@ pub enum Action {
     Redo,
     /// Jump to the composer and type.
     Compose,
-    /// Ask the agent now (long press: toggle auto).
-    Pi,
     /// The floating button: opens / closes the tray (drag it to move both).
     ToggleTray,
     /// Send / skip an agent's drawing request (figure block).
@@ -126,8 +129,6 @@ fn slots() -> Vec<Slot> {
     for a in [Action::Undo, Action::Redo, Action::Compose] {
         v.push(Slot::Item(a, 48.0, 20.0));
     }
-    v.push(Slot::Space(8.0));
-    v.push(Slot::Item(Action::Pi, 62.0, 12.0));
     v.push(Slot::Space(18.0));
     v
 }
@@ -228,6 +229,24 @@ impl Layout {
         }
     }
 
+    /// Reveal from the end nearest the pencil, or from its x position on horizontal docks.
+    pub fn revealed_tray(&self, progress: f32) -> Option<Rect> {
+        let mut r = self.tray?;
+        let remaining = (1.0 - progress / 0.72).max(0.0).powi(3);
+        if self.dock.vertical() {
+            let cut = (r.h - FAB).max(0.0) * remaining;
+            if self.fab.y > r.y {
+                r.y += cut;
+            }
+            r.h -= cut;
+        } else {
+            let cut = (r.w - FAB).max(0.0) * remaining;
+            r.x += cut * ((self.fab.x + FAB / 2.0 - r.x) / r.w).clamp(0.0, 1.0);
+            r.w -= cut;
+        }
+        Some(r)
+    }
+
     pub fn hit(&self, x: f32, y: f32) -> Option<Action> {
         self.buttons
             .iter()
@@ -269,10 +288,6 @@ fn fill_poly(window: &mut Window, pts: &[(f32, f32)], color: u32, alpha: f32) {
             rgba((color << 8) | (alpha.clamp(0.0, 1.0) * 255.0) as u32),
         );
     }
-}
-
-pub fn paint_polygon(window: &mut Window, pts: &[(f32, f32)], color: u32, alpha: f32) {
-    fill_poly(window, pts, color, alpha);
 }
 
 /// Fill a polygon shifted by (dx, dy) without copying it.
@@ -371,17 +386,7 @@ pub fn paint_tool(window: &mut Window, bounds: Bounds<Pixels>, tool: Tool, ink: 
         dot(window, x, y, r, c, 1.0);
     };
     match tool {
-        Tool::Pencil => {
-            rect(window, -8.0, 22.0, 16.0, 80.0, 2.0, 0xf2c14e);
-            rect(window, -2.5, 22.0, 5.0, 80.0, 0.0, 0xe2a935);
-            poly(
-                window,
-                &[(-8.0, 22.5), (8.0, 22.5), (0.0, 2.0)],
-                0xeed6ad,
-                1.0,
-            );
-            poly(window, &[(-3.2, 10.0), (3.2, 10.0), (0.0, 2.0)], ink, 1.0);
-        }
+        Tool::Pencil => paint_pencil(window, |x, y| map(x * 2.0, y * 2.6 + 2.0), Some(ink)),
         Tool::Pen => {
             poly(
                 window,
@@ -429,44 +434,68 @@ pub fn paint_tool(window: &mut Window, bounds: Bounds<Pixels>, tool: Tool, ink: 
     }
 }
 
-/// Clawd, the little terracotta Claude mascot, in pixel art.
-const CLAWD: [&str; 8] = [
-    "..########..",
-    "..#o####o#..",
-    "############",
-    "############",
-    "..########..",
-    "..########..",
-    "..#.#..#.#..",
-    "..#.#..#.#..",
-];
-pub const CLAWD_ORANGE: u32 = 0xdb7a5a;
-
-pub fn paint_clawd(window: &mut Window, cx: f32, cy: f32, pixel: f32, alpha: f32) {
-    let w = CLAWD[0].len() as f32 * pixel;
-    let h = CLAWD.len() as f32 * pixel;
-    let (x0, y0) = (cx - w / 2.0, cy - h / 2.0);
-    for (row, line) in CLAWD.iter().enumerate() {
-        for (col, c) in line.chars().enumerate() {
-            let color = match c {
-                '#' => CLAWD_ORANGE,
-                'o' => 0x000000,
-                _ => continue,
-            };
-            // Overlap by a hair so the pixels don't show seams.
-            window.paint_quad(quad(
-                Bounds {
-                    origin: point(px(x0 + col as f32 * pixel), px(y0 + row as f32 * pixel)),
-                    size: size(px(pixel + 0.4), px(pixel + 0.4)),
-                },
-                px(0.0),
-                rgba((color << 8) | (alpha * 255.0) as u32),
-                px(0.0),
-                rgba(0),
-                Default::default(),
-            ));
-        }
+/// Local coordinates run from the graphite point toward the eraser.
+fn paint_pencil(
+    window: &mut Window,
+    map: impl Fn(f32, f32) -> (f32, f32),
+    tray_ink: Option<u32>,
+) {
+    let mut face = |points: &[(f32, f32)], color| {
+        let pts: Vec<_> = points.iter().map(|&(x, y)| map(x, y)).collect();
+        fill_poly(window, &pts, color, 1.0);
+    };
+    // Lay the facets over a continuous base so antialiasing leaves no gaps.
+    let (end, wood, shade, barrel, highlight, shadow, ink) = match tray_ink {
+        Some(ink) => (40., 0xffdfa6, 0xd39a65, 0xffb52d, 0xffe480, 0xd77a1c, ink),
+        None if crate::theme::dark() => (24., 0xeaeaea, 0x777777, 0x333333, 0x626262, 0x151515, 0x101010),
+        None => (24., 0xd2d2d2, 0x858585, 0xececec, 0xffffff, 0x999999, 0x686868),
+    };
+    face(&[(0., 0.), (-4., 8.), (-4., end), (4., end), (4., 8.)], wood);
+    face(&[(0., 0.), (4., 8.), (4., 10.), (1.5, 8.)], shade);
+    face(&[(-4., 8.), (-2., 9.), (0., 8.), (2., 9.), (4., 8.), (4., end), (-4., end)], barrel);
+    face(&[(-4., 8.), (-2., 9.), (-2., end), (-4., end)], highlight);
+    face(&[(2., 9.), (4., 8.), (4., end), (2., end)], shadow);
+    face(&[(0., 0.), (-1.8, 3.6), (1.8, 3.6)], ink);
+    if tray_ink.is_none() {
+        // Rounded eraser and crimped metal ferrule.
+        face(&[(-4., 24.), (-4., 28.5), (-3.5, 29.5), (-2.5, 30.),
+               (2.5, 30.), (3.5, 29.5), (4., 28.5), (4., 24.)], 0x777777);
+        face(&[(-4., 25.), (-4., 28.), (-2., 29.), (-2., 25.)], 0xcacaca);
+        face(&[(-4., 22.), (4., 22.), (4., 25.5), (-4., 25.5)], 0xffffff);
+        face(&[(2., 22.), (4., 22.), (4., 25.5), (2., 25.5)], 0x888888);
+        face(&[(-4., 23.4), (4., 23.4), (4., 24.2), (-4., 24.2)], 0x555555);
     }
+}
+
+pub fn paint_tool_button(window: &mut Window, bounds: Bounds<Pixels>, open: bool) {
+    let c = bounds.center();
+    let (x, y) = (f32::from(c.x), f32::from(c.y));
+    let color = crate::theme::pal().paper;
+    if open {
+        for s in [-7., 7.] {
+            let ends = [(x - 7., y - s), (x + 7., y + s)];
+            polyline(window, &ends, 2.4, color, 1.);
+            for (a, b) in ends {
+                dot(window, a, b, 1.2, color, 1.);
+            }
+        }
+    } else {
+        let k = std::f32::consts::FRAC_1_SQRT_2;
+        let at = |u: f32, v: f32| (x + (v - 15. + u) * k, y + (15. - v + u) * k);
+        paint_pencil(window, at, None);
+    }
+}
+
+pub fn paint_send(window: &mut Window, bounds: Bounds<Pixels>) {
+    let c = bounds.center();
+    let (x, y) = (f32::from(c.x), f32::from(c.y));
+    let paper = crate::theme::pal().paper;
+    let tip = (x + 11., y - 11.);
+    let fold = (x - 4., y + 2.);
+    let tail = (x - 3., y + 10.);
+    fill_poly(window, &[tip, fold, tail, (x + 2., y + 5.)], paper, 0.48);
+    fill_poly(window, &[(x - 12., y - 2.), tip, fold], paper, 1.);
+    fill_poly(window, &[tip, (x + 5., y + 11.), (x - 2., y + 4.)], paper, 0.88);
 }
 
 fn polyline(window: &mut Window, pts: &[(f32, f32)], width: f32, color: u32, alpha: f32) {
