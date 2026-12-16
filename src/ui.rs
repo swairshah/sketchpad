@@ -104,6 +104,8 @@ pub enum Action {
     /// The send button on the right: tap sends; long press dictates (voxtype), tap again to stop and
     /// put the words in the composer.
     SendButton,
+    /// A reply's run of tool calls (block, first part): roll it open or closed.
+    ToggleTools(usize, usize),
     /// The × on a row: ask whether to delete that notebook.
     DeleteNotebook(usize),
     /// The answer: delete it, or keep it.

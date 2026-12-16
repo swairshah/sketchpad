@@ -138,6 +138,8 @@ impl CodeGeom {
 }
 
 const SIDE_HEAD: f32 = 42.0;
+/// One tool call's line in a reply.
+const TOOL_ROW: f32 = 22.0;
 /// Width of the notebook list on the left.
 const NOTEBOOKS_W: f32 = 360.0;
 const NOTEBOOKS_BUTTON: Rect = Rect::new(14.0, 12.0, 34.0, 34.0);
@@ -446,6 +448,9 @@ pub struct Pad {
     touch_blocked: bool,
     /// When the pen last left the glass's range (a palm lifting just after is still the hand).
     pen_left_at: Option<Instant>,
+    /// Runs of tool calls rolled open (block, first part), and when each last turned (open or shut).
+    tools_open: HashSet<(usize, usize)>,
+    tools_turned: HashMap<(usize, usize), Instant>,
 }
 
 /// The agent's model when none was picked (keep in step with agent/notebook-agent.ts).
@@ -688,6 +693,8 @@ impl Pad {
             finger_draw: settings.get("finger_draw").and_then(Value::as_bool).unwrap_or(false),
             touch_blocked: false,
             pen_left_at: None,
+            tools_open: HashSet::new(),
+            tools_turned: HashMap::new(),
         };
         // The agent shows this notebook's conversation. A notebook from before each had its own uses the first one.
         if pad.nb.conversation.is_none() && !pad.nb.blocks.is_empty() {
@@ -1714,6 +1721,13 @@ impl Pad {
             Action::Deny => self.decide(false),
             Action::Notebooks => self.toggle_notebooks(),
             Action::SendButton => self.send_tap(),
+            Action::ToggleTools(block, part) => {
+                let key = (block, part);
+                if !self.tools_open.remove(&key) {
+                    self.tools_open.insert(key);
+                }
+                self.tools_turned.insert(key, Instant::now());
+            }
             Action::OpenNotebook(row) => {
                 // Tapping elsewhere while a row asks "delete?" just lets go of the question.
                 if self.notebooks.as_mut().and_then(|l| l.confirm.take()).is_none() {
@@ -3800,6 +3814,8 @@ impl Pad {
         self.sel_from = None;
         self.code_ask = None;
         self.confirm = None;
+        self.tools_open.clear();
+        self.tools_turned.clear();
         self.history = History::default();
         *self.sent_ink.borrow_mut() = None;
         self.editor.set_text(&self.nb.draft);
@@ -5355,51 +5371,17 @@ impl Pad {
                         Part::Space { height } => {
                             content = content.child(div().h(zp(*height - 10.0).max(zp(0.0))));
                         }
-                        Part::Tool { name, summary } => {
-                            content = content.child(
-                                div()
-                                    .flex()
-                                    .min_w_0()
-                                    .gap(zp(8.0))
-                                    .text_size(zp(13.0))
-                                    .child(div().flex_none().text_color(rgb(p().ink2)).child(match name.as_str() {
-                                        "bash" => "Ran".to_owned(),
-                                        "read" | "browser_read" => "Read".to_owned(),
-                                        "browser_search" => "Searched".to_owned(),
-                                        "browser_open" => "Opened".to_owned(),
-                                        "browser_snapshot" => "Looked at tab".to_owned(),
-                                        "browser_act" => "Browser".to_owned(),
-                                        "browser_show" => "Showed you tab".to_owned(),
-                                        "browser_close" => "Closed tab".to_owned(),
-                                        "write" => "Wrote".to_owned(),
-                                        "edit" => "Edited".to_owned(),
-                                        "skill" => "Using skill".to_owned(),
-                                        "code_open" => "Opened".to_owned(),
-                                        "code_read" => "Read code".to_owned(),
-                                        "code_edit" => "Edited code".to_owned(),
-                                        other => other.to_owned(),
-                                    }))
-                                    // One line, cut at the column with an ellipsis (syncpi's .tool-arg).
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(mono())
-                                            .text_size(zp(12.5))
-                                            .text_color(rgb(p().muted))
-                                            .child({
-                                                // Mono: 0.6 em per char, after a verb up to "Edited" wide.
-                                                let fits = ((COL_W - EDITOR_GUTTER - 70.0) / (12.5 * 0.6)) as usize;
-                                                let line = summary.split_whitespace().collect::<Vec<_>>().join(" ");
-                                                if line.chars().count() > fits {
-                                                    format!("{}…", line.chars().take(fits - 1).collect::<String>())
-                                                } else {
-                                                    line
-                                                }
-                                            }),
-                                    ),
-                            );
+                        Part::Tool { .. } => {
+                            // A run of tool calls is one drum: render it at its first call.
+                            if pi > 0 && matches!(parts[pi - 1], Part::Tool { .. }) {
+                                continue;
+                            }
+                            let run: Vec<(&str, &str)> = parts[pi..]
+                                .iter()
+                                .map_while(|p| if let Part::Tool { name, summary } = p { Some((name.as_str(), summary.as_str())) } else { None })
+                                .collect();
+                            let live = streaming && pi + run.len() == n_parts;
+                            content = content.child(self.tool_run(i, pi, &run, live));
                         }
                         Part::Sketch { strokes, labels, height } => {
                             let z = self.zoom;
@@ -6014,6 +5996,122 @@ impl Pad {
             )
             .child(card)
             .child(self.render_notebooks_button())
+            .into_any_element()
+    }
+
+    /// One tool call: what was done, and on what (one line, cut with an ellipsis).
+    fn tool_row(name: &str, summary: &str) -> gpui::Div {
+        let verb = match name {
+            "bash" => "Ran",
+            "read" | "browser_read" => "Read",
+            "browser_search" => "Searched",
+            "browser_open" | "code_open" => "Opened",
+            "browser_snapshot" => "Looked at tab",
+            "browser_act" => "Browser",
+            "browser_show" => "Showed you tab",
+            "browser_close" => "Closed tab",
+            "write" => "Wrote",
+            "edit" => "Edited",
+            "skill" => "Using skill",
+            "code_read" => "Read code",
+            "code_edit" => "Edited code",
+            other => other,
+        };
+        // Mono: 0.6 em per char, after a verb up to "Edited" wide.
+        let fits = ((COL_W - EDITOR_GUTTER - 110.0) / (12.5 * 0.6)) as usize;
+        let line = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = if line.chars().count() > fits { format!("{}…", line.chars().take(fits.saturating_sub(1)).collect::<String>()) } else { line };
+        div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .h(zp(TOOL_ROW))
+            .gap(zp(8.0))
+            .text_size(zp(13.0))
+            .child(div().flex_none().text_color(rgb(p().ink2)).child(verb.to_owned()))
+            .child(div().flex_1().min_w_0().truncate().font_family(mono()).text_size(zp(12.5)).text_color(rgb(p().muted)).child(line))
+    }
+
+    /// A reply's run of tool calls as a drum one line tall. While the agent works, each new call rolls
+    /// in from below as the last rolls away; afterwards the last call shows, and a tap rolls the whole
+    /// run down (and back up).
+    fn tool_run(&self, block: usize, part: usize, run: &[(&str, &str)], live: bool) -> AnyElement {
+        const ROLL: Duration = Duration::from_millis(280);
+        let n = run.len();
+        let key = (block, part);
+        let row = |k: usize| Self::tool_row(run[k].0, run[k].1);
+        let ease = |t: f32| 1.0 - (1.0 - t).powi(3);
+        if live {
+            // The newest call rolls in; the one before it rolls up and away.
+            let mut drum = div().relative().h(zp(TOOL_ROW)).overflow_hidden();
+            if n > 1 {
+                drum = drum.child(
+                    div().absolute().left(px(0.0)).right(px(0.0)).top(px(0.0)).child(row(n - 2)).with_animation(
+                        SharedString::from(format!("tool-out-{block}-{part}-{n}")),
+                        Animation::new(ROLL),
+                        move |el, t| {
+                            let t = ease(t);
+                            el.top(zp(-TOOL_ROW * t)).opacity((1.0 - t) * 0.9)
+                        },
+                    ),
+                );
+            }
+            drum = drum.child(
+                div().absolute().left(px(0.0)).right(px(0.0)).top(px(0.0)).child(row(n - 1)).with_animation(
+                    SharedString::from(format!("tool-in-{block}-{part}-{n}")),
+                    Animation::new(ROLL),
+                    move |el, t| {
+                        let t = ease(t);
+                        el.top(zp(TOOL_ROW * (1.0 - t))).opacity(0.25 + 0.75 * t)
+                    },
+                ),
+            );
+            return drum.into_any_element();
+        }
+        // Done: the last call, and the rest rolled up above it; a tap turns the drum.
+        let open = self.tools_open.contains(&key);
+        let turning = self.tools_turned.get(&key).map(|t| t.elapsed()).filter(|e| *e < ROLL);
+        let (from, to) = if open { (1.0, n as f32) } else { (n as f32, 1.0) };
+        let m = self.measured.clone();
+        let mut list = div().absolute().left(px(0.0)).right(px(0.0)).flex().flex_col();
+        for k in 0..n {
+            list = list.child(row(k));
+        }
+        // Rows sit at the bottom of the drum, so the last call stays in place as it opens and shuts.
+        let drum = div().relative().flex_1().min_w_0().overflow_hidden();
+        let drum = match turning {
+            Some(_) if n > 1 => drum
+                .child(list.with_animation(SharedString::from(format!("tools-list-{block}-{part}-{open}")), Animation::new(ROLL), move |el, t| {
+                    let rows = from + (to - from) * ease(t);
+                    el.top(zp(TOOL_ROW * (rows - n as f32)))
+                }))
+                .with_animation(SharedString::from(format!("tools-drum-{block}-{part}-{open}")), Animation::new(ROLL), move |el, t| {
+                    el.h(zp(TOOL_ROW * (from + (to - from) * ease(t))))
+                })
+                .into_any_element(),
+            _ => drum.h(zp(TOOL_ROW * to)).child(list.top(zp(TOOL_ROW * (to - n as f32)))).into_any_element(),
+        };
+        let more = (n > 1).then(|| {
+            div()
+                .flex_none()
+                .h(zp(TOOL_ROW))
+                .flex()
+                .items_center()
+                .gap(zp(4.0))
+                .font_family(mono())
+                .text_size(zp(11.0))
+                .text_color(rgb(p().faint))
+                .child(if open { "▾".to_owned() } else { format!("+{}  ▸", n - 1) })
+        });
+        div()
+            .relative()
+            .flex()
+            .items_end()
+            .gap(zp(10.0))
+            .cursor_pointer()
+            .child(drum)
+            .children(more)
+            .when(n > 1, |d| d.child(probe(move |b| m.borrow_mut().hits.push((screen_rect(b), Action::ToggleTools(block, part))))))
             .into_any_element()
     }
 
