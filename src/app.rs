@@ -29,6 +29,7 @@ use crate::{
     export::{self, Figure},
     ink::{self, History, Sample, Stroke, Tool},
     input::InputEvent,
+    timeline::{Kind, Recap},
     ipc::{Command, Request},
     markdown::{self, Block as Md, Rich},
     notebook::{self, Block, Checkpoint, Notebook, Part, Skill, SkillMap},
@@ -1405,25 +1406,8 @@ impl Pad {
 
     // ------------------------------------------------------------- rail
 
-    /// Marks on the checkpoint rail: (screen y, block, is agent checkpoint, title).
-    fn rail(&self) -> Vec<(f32, usize, bool, String, String)> {
-        let mut marks: Vec<(usize, bool, String, String)> = Vec::new();
-        for (i, b) in self.nb.blocks.iter().enumerate() {
-            if let Block::User { text, attachment, .. } = b {
-                let title = if text.trim().is_empty() {
-                    attachment.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| "Handwriting".into())
-                } else {
-                    text.lines().next().unwrap_or_default().chars().take(70).collect()
-                };
-                marks.push((i, false, title, String::new()));
-            }
-            if let Block::Figure { prompt, from, .. } = b {
-                marks.push((i, false, format!("{from}: {prompt}"), String::new()));
-            }
-            for c in self.nb.checkpoints.iter().filter(|c| c.block == i) {
-                marks.push((i, c.agent, c.title.clone(), c.summary.clone()));
-            }
-        }
+    fn rail(&self) -> Vec<(f32, usize, Recap)> {
+        let marks = self.nb.timeline();
         let n = marks.len();
         if n == 0 {
             return Vec::new();
@@ -1434,7 +1418,7 @@ impl Pad {
         marks
             .into_iter()
             .enumerate()
-            .map(|(k, (b, agent, title, summary))| (y0 + k as f32 * gap + gap / 2.0, b, agent, title, summary))
+            .map(|(k, (b, recap))| (y0 + k as f32 * gap + gap / 2.0, b, recap))
             .collect()
     }
 
@@ -2011,6 +1995,7 @@ impl Pad {
             attachment,
             quote,
             request_id: Some(request_id.clone()),
+            recap: None,
         });
         self.nb.blocks.push(Block::Agent {
             parts: Vec::new(),
@@ -2269,6 +2254,12 @@ impl Pad {
                     "The side panel is not showing it right now (the human opens it with :progress)."
                 };
                 json!({"ok": true, "summary": format!("Skill map saved. {seen}")})
+            }
+            "checkpoint" if payload.get("requestId").is_some() => {
+                let id = payload["requestId"].as_str().unwrap_or_default();
+                let saved = serde_json::from_value::<Recap>(payload.clone())
+                    .is_ok_and(|entry| self.nb.record_recap(id, entry));
+                if saved { json!({"ok":true}) } else { json!({"ok":false,"error":"Invalid timeline entry or unknown turn"}) }
             }
             "checkpoint" => {
                 let block = self.nb.blocks.len().saturating_sub(1);
@@ -6957,21 +6948,30 @@ impl Render for Pad {
         // ---- checkpoint rail
         let rail = self.rail();
         if !rail.is_empty() {
-            let current = self.current_block();
+            let current = self.current_block().and_then(|i| {
+                rail.iter().rev().find(|m| m.1 <= i).map(|m| m.1)
+            });
             let hover = self
                 .mouse
                 .or(self.pen_hover)
                 .filter(|(x, _)| *x > w - 46.0)
                 .and_then(|(x, y)| self.rail_hit(x, y));
             let mut tip = None;
-            for (y, block, agent, title, summary) in &rail {
-                let is_current = Some(*block) == current;
+            for (y, block, recap) in &rail {
                 let is_hover = hover == Some(Action::Jump(*block));
-                let (wdt, color) = match (agent, is_current || is_hover) {
-                    (true, true) => (22.0, tint(p().terra, 0xff)),
-                    (true, false) => (16.0, tint(p().terra, 0x99)),
+                let selected = Some(*block) == current || is_hover;
+                let accent = match recap.kind {
+                    Kind::Summary => p().muted,
+                    Kind::Concept => p().user,
+                    Kind::Breakthrough => p().ok,
+                    Kind::Milestone => p().terra,
+                };
+                let highlight = recap.kind != Kind::Summary;
+                let (wdt, color) = match (highlight, selected) {
+                    (true, true) => (24.0, tint(accent, 0xff)),
+                    (true, false) => (18.0, tint(accent, 0xb8)),
                     (false, true) => (18.0, tint(p().ink_dark, 0xcc)),
-                    (false, false) => (12.0, tint(p().ink_dark, 0x33)),
+                    (false, false) => (12.0, tint(p().ink_dark, 0x55)),
                 };
                 root = root.child(
                     div()
@@ -6979,19 +6979,19 @@ impl Render for Pad {
                         .right(px(14.0))
                         .top(px(y - 1.0))
                         .w(px(wdt))
-                        .h(px(if *agent { 3.0 } else { 2.0 }))
+                        .h(px(if highlight { 3.0 } else { 2.0 }))
                         .rounded(px(1.5))
                         .bg(color),
                 );
                 if is_hover && tip.is_none() {
-                    tip = Some((*y, *agent, title.clone(), summary.clone()));
+                    tip = Some((*y, accent, recap));
                 }
             }
-            if let Some((y, agent, title, summary)) = tip {
+            if let Some((y, accent, recap)) = tip {
                 let mut card = div()
                     .absolute()
                     .right(px(48.0))
-                    .top(px((y - 22.0).max(8.0)))
+                    .top(px((y - 22.0).clamp(8.0, (h - 190.0).max(8.0))))
                     .w(px(300.0))
                     .p(px(12.0))
                     .rounded(px(12.0))
@@ -7005,12 +7005,14 @@ impl Render for Pad {
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(rgb(if agent { p().terra } else { p().muted }))
-                            .child(if agent { "CHECKPOINT" } else { "YOU ASKED" }),
+                            .font_family(mono())
+                            .text_color(rgb(accent))
+                            .child(recap.kind.label()),
                     )
-                    .child(div().text_size(px(14.0)).line_height(px(20.0)).child(title));
-                if !summary.is_empty() {
-                    card = card.child(div().text_size(px(13.0)).text_color(rgb(p().card_text)).child(summary));
+                    .child(div().font_family(serif()).text_size(px(16.0)).line_height(px(21.0)).child(recap.title.clone()));
+                if !recap.summary.is_empty() {
+                    card = card.child(div().font_family(sans()).text_size(px(13.0)).line_height(px(18.0))
+                        .text_color(rgb(p().card_text)).child(recap.summary.clone()));
                 }
                 root = root.child(card);
             }

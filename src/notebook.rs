@@ -41,6 +41,8 @@ pub enum Block {
         /// The agent request it went out as (to attach the ink caption later).
         #[serde(default)]
         request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recap: Option<crate::timeline::Recap>,
     },
     Agent {
         parts: Vec<Part>,
@@ -270,6 +272,7 @@ impl Notebook {
             .unwrap_or(0);
         ink::reserve_ids(max_id);
         let mut nb = nb;
+        nb.import_recaps(path);
         if nb.version < 2 {
             // Older notebooks stored x as window px of a full-width (1280 px) window.
             for s in &mut nb.ink {

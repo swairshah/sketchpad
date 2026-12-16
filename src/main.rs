@@ -16,6 +16,7 @@ mod notebook;
 mod recording_cue;
 mod terminal;
 mod theme;
+mod timeline;
 mod ops;
 mod skill;
 mod ui;

@@ -123,17 +123,18 @@ const drawTool = defineTool({
 const checkpointTool = defineTool({
 	name: "checkpoint",
 	description:
-		"Mark a checkpoint in the notebook's margin rail: a point the human may want to come back to (an idea settled, " +
-		"a solution reached, a decision made). Title of a few words, optional one-sentence summary. At most one per reply. " +
-		"It ends your reply, so call it last, after everything you want to say.",
+		"Optional bookmark for a major learning moment. Skip most turns. Call at most once, after the full answer. " +
+		"Use the current notebook turn ID. The recap appears only in the margin and this call ends the reply.",
 	parameters: Type.Object({
-		title: Type.String({ maxLength: 80 }),
-		summary: Type.Optional(Type.String({ maxLength: 300 })),
+		requestId: Type.String({ description: "Copy the ID from the current <timeline_turn> tag." }),
+		kind: Type.String({ enum: ["concept", "breakthrough", "milestone"] }),
+		title: Type.String({ minLength: 1, maxLength: 64, description: "A specific topic in 2–6 words." }),
+		summary: Type.String({ minLength: 1, maxLength: 165, description: "One concrete takeaway from the exchange, in your own words." }),
 	}),
 	async execute(args) {
-		await canvas("checkpoint", { title: args.title, summary: args.summary ?? "" });
-		// The checkpoint closes the reply: no model turn after it to narrate "I've created a checkpoint".
-		return { output: [{ type: "text", text: "Checkpoint marked." }], control: { terminate: true } };
+		const result = await canvas("checkpoint", { requestId: args.requestId, kind: args.kind, title: args.title, summary: args.summary });
+		if (!result?.ok) throw new Error(result?.error ?? "Timeline entry could not be saved.");
+		return { output: [{ type: "text", text: "Timeline updated." }], control: { terminate: true } };
 	},
 });
 
@@ -493,7 +494,9 @@ How you answer:
 - Diagrams: either a fenced \`\`\`svg block (rendered as an image; give it a viewBox, keep it clean, transparent background, readable 14-18px text in IBM Plex Sans, and stay in one consistent palette: strokes and text #26241f, accents and highlights #c15f3c, fills #f1e9db), or the sketch tool for hand-drawn figures (always your terracotta pen). Prefer svg for precise diagrams (flowcharts, architectures, plots); sketch for quick visual explanations and for marking up the human's own work.
 - The human annotates with ink: circles, arrows, scribbles, handwriting. Their message tells you what changed and includes images; read the handwriting carefully. Respond to annotations as you would to comments.
 - You may draw on their page (sketch with anchor 'page') to answer in place: circle, underline, point, label, or correct. Erase only when correcting or asked.
-- Mark a checkpoint when something worth returning to is settled.
+- Keep the timeline sparse. Most replies should end without a checkpoint. Skip side questions, names, dates, trivia, clarifications, routine tasks, hints, acknowledgments and repeated explanations. For example, how Lean checks proofs can deserve a bookmark. Who created Lean does not. When unsure, skip it.
+- Save one checkpoint for a substantial new mental model ("concept"), a learner demonstrating understanding by applying an idea or correcting a misconception ("breakthrough"), or a significant decision, completed solution or explicitly requested bookmark ("milestone"). Prefer one takeaway for a sequence of related turns. Do not infer mastery from agreement.
+- If you mark a checkpoint, use the current <timeline_turn> ID after the full visible answer. Write the takeaway in the human's language. Omit mark IDs, raw markup and answers to open exercises. Never narrate the tool call.
 - Be concise and warm. Never use emojis.
 - You also have read/write/edit/bash tools in a scratch workspace (${WORKSPACE}); use them when running code or computing something actually helps.
 - Code editor: the side panel can hold one file in a real editor (code_open). Use it when code is the subject: the human wants to write, read, debug or be walked through code. While it is open, each of their messages tells you the file, their cursor and selection, the text when it changed, and where they drew on it (lines and columns, plus a picture). Point at code with code_mark rather than quoting it at length; change it with code_edit so they see the change happen. Short snippets that are just part of an answer still belong in your reply as fenced code.${SKILL_LIST}`;
@@ -766,7 +769,8 @@ async function main(): Promise<void> {
 			switch (message.type) {
 				case "send": {
 					const images = (message.images ?? []).map((i: { data: string; mimeType: string }) => ({ type: "image", data: i.data, mimeType: i.mimeType }));
-					const content = images.length ? [{ type: "text", text: message.text }, ...images] : message.text;
+					const turn = message.text + "\n<timeline_turn>" + message.requestId + "</timeline_turn>";
+					const content = images.length ? [{ type: "text", text: turn }, ...images] : turn;
 					const submission = await conv.submit({ type: "input", content, requestId: message.requestId }, context);
 					if (message.describe && images.length) void describeInk(message.requestId, images, message.typed ?? "");
 					void submission.wait(context).then((settled) => {
