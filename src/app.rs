@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::{
     code,
+    dictation,
     diff,
     durable::{FromAgent, ToAgent},
     export::{self, Figure},
@@ -440,8 +441,10 @@ pub struct Pad {
     send_press: Option<Instant>,
     send_long: bool,
     voice: Voice,
-    /// The transcript on its way back from voxtype.
-    voice_rx: Option<Receiver<Result<String, String>>>,
+    /// The dictation being recorded (or transcribed): speech interleaved with marks and comments.
+    dictation: Option<dictation::Session>,
+    /// Marks made while dictating, waiting to go out with the next message (their `[mark N]` tags are in it).
+    dictated: Vec<dictation::Mark>,
     /// Fingers draw too (otherwise, as with a pencil on an iPad, only the pen draws and fingers scroll).
     finger_draw: bool,
     /// The hand on the glass is a resting palm (it came down near the pen, or looks like one): ignored until it lifts.
@@ -689,7 +692,8 @@ impl Pad {
             send_press: None,
             send_long: false,
             voice: Voice::Idle,
-            voice_rx: None,
+            dictation: None,
+            dictated: Vec::new(),
             finger_draw: settings.get("finger_draw").and_then(Value::as_bool).unwrap_or(false),
             touch_blocked: false,
             pen_left_at: None,
@@ -1180,6 +1184,7 @@ impl Pad {
             self.focus_side(true);
         }
         let Some(doc) = self.code.as_mut() else { return };
+        let mut marked = false;
         match (self.code_pen, touching) {
             (false, true) => {
                 self.code_pen = true;
@@ -1218,6 +1223,7 @@ impl Pad {
                         before.pop();
                         doc.history.checkpoint(&before);
                     }
+                    marked = true;
                     self.last_ink_code = true;
                     self.last_ink_change = Some(Instant::now());
                     self.pen_new_ink = true;
@@ -1226,6 +1232,9 @@ impl Pad {
                 self.touch();
             }
             _ => {}
+        }
+        if marked {
+            self.dictation_mark(true, false);
         }
     }
 
@@ -1508,6 +1517,7 @@ impl Pad {
 
     fn end(&mut self) {
         let changed = self.drawing || self.erase_changed;
+        let erased = !self.drawing && self.erase_changed;
         if let Some(before) = self.erase_before.take() {
             if self.erase_changed {
                 self.history.checkpoint(&before);
@@ -1519,6 +1529,7 @@ impl Pad {
         if changed {
             self.last_ink_code = false;
             self.last_ink_change = Some(Instant::now());
+            self.dictation_mark(false, erased);
             if self.stroke_by_pen {
                 self.pen_new_ink = true;
                 self.pen_lift_at = Some(Instant::now());
@@ -1588,56 +1599,71 @@ impl Pad {
         }
     }
 
-    fn voice_file() -> PathBuf {
-        std::env::temp_dir().join(format!("sketchpad-voice-{}.txt", std::process::id()))
-    }
-
-    /// Long press on the send button: voxtype records until the next tap.
+    /// Long press on the send button: record until the next tap. Marks and comments made meanwhile
+    /// are woven into the transcript where they happened.
     fn start_dictation(&mut self) {
-        let file = Self::voice_file();
-        let _ = std::fs::remove_file(&file);
-        let out = std::process::Command::new("voxtype")
-            .args(["record", "start", &format!("--file={}", file.display()), "--no-osd", "--no-auto-submit", "--no-smart-auto-submit"])
-            .output();
-        match out {
-            Ok(o) if o.status.success() => {
+        match dictation::Session::start() {
+            Ok(session) => {
+                self.dictation = Some(session);
                 self.voice = Voice::Recording(Instant::now());
-                crate::recording_cue::play();
-                self.toast("Listening… tap the button to stop");
+                self.toast("Listening… mark and comment as you talk; tap the button to stop");
             }
-            Ok(o) => {
-                let err = String::from_utf8_lossy(&o.stderr).trim().to_owned();
-                self.toast(if err.is_empty() { "voxtype could not start recording (is its daemon running?)".to_owned() } else { format!("voxtype: {err}") });
-            }
-            Err(_) => self.toast("Dictation needs voxtype (not found)"),
+            Err(e) => self.toast(e),
         }
     }
 
-    /// Stop recording; voxtype transcribes in the background and the words land in the composer.
+    /// Stop recording; the last words are transcribed and the whole lot lands in the composer.
     fn stop_dictation(&mut self) {
-        self.voice = Voice::Transcribing;
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.voice_rx = Some(rx);
-        std::thread::spawn(move || {
-            let out = std::process::Command::new("voxtype").args(["record", "stop", "--wait", "--json", "--timeout", "120"]).output();
-            let result = match out {
-                Err(e) => Err(format!("voxtype: {e}")),
-                Ok(o) => {
-                    let v: Value = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
-                    match (o.status.code(), v.get("text").and_then(Value::as_str)) {
-                        (Some(0), Some(t)) => Ok(t.to_owned()),
-                        (Some(3), _) => Ok(String::new()),
-                        _ => Err(v
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("voxtype could not transcribe: {}", String::from_utf8_lossy(&o.stderr).trim()))),
-                    }
+        if let Some(session) = self.dictation.as_mut() {
+            session.stop();
+            self.voice = Voice::Transcribing;
+        } else {
+            self.voice = Voice::Idle;
+        }
+    }
+
+    /// Something was drawn while dictating (the newest stroke, on the page or the code): it joins the
+    /// transcript as a mark, described by what it is drawn over.
+    fn dictation_mark(&mut self, on_code: bool, erased: bool) {
+        if !matches!(self.voice, Voice::Recording(_)) || self.dictation.is_none() {
+            return;
+        }
+        let (what, rect) = if on_code {
+            let cell = self.code_cell;
+            let Some(doc) = self.code.as_ref() else { return };
+            let Some(stroke) = doc.ink.last() else { return };
+            (format!("on the code ({}): {}", doc.name(), doc.describe(stroke, cell)), None)
+        } else {
+            let stroke = self.nb.ink.last().filter(|s| !s.by_agent && !erased);
+            let Some(stroke) = stroke else {
+                if let Some(d) = self.dictation.as_mut() {
+                    d.mark("erased some ink".to_owned(), None);
                 }
+                return;
             };
-            let _ = std::fs::remove_file(Self::voice_file());
-            let _ = tx.send(result);
-        });
+            let (_, b) = stroke.shape();
+            let r = Rect::new(b[0], b[1], (b[2] - b[0]).max(1.0), (b[3] - b[1]).max(1.0));
+            // The passage it sits on: the text it overlaps most (with a little slack).
+            let near = Rect::new(r.x - 24.0, r.y - 24.0, r.w + 48.0, r.h + 48.0);
+            let over = |a: &Rect| ((near.x + near.w).min(a.x + a.w) - near.x.max(a.x)).max(0.0) * ((near.y + near.h).min(a.y + a.h) - near.y.max(a.y)).max(0.0);
+            let best = self
+                .measured
+                .borrow()
+                .anchors
+                .iter()
+                .filter(|(a, rect)| a.block != INK_BLOCK && over(rect) > 0.0)
+                .max_by(|x, y| over(x.1).total_cmp(&over(y.1)))
+                .map(|(a, _)| *a);
+            let passage = best.map(|a| dictation::short(self.anchor_text(a), 70)).filter(|t| !t.is_empty());
+            let at = format!("pen strokes at x={:.0}..{:.0}, y={:.0}..{:.0} (document px)", r.x, r.x + r.w, r.y, r.y + r.h);
+            (match passage {
+                Some(t) => format!("{at}, over \"{t}\""),
+                None => format!("{at}, away from the text"),
+            }, Some(r))
+        };
+        if let Some(d) = self.dictation.as_mut() {
+            d.mark(what, rect);
+        }
     }
 
     /// The words of a dictation, at the end of the composer, ready to send with the next tap.
@@ -1983,6 +2009,14 @@ impl Pad {
         context.push_str("\n</notebook>");
         let (code_context, code_news) = self.code_context(&mut images);
         context.push_str(&code_context);
+        // Marks made while dictating: what each [mark N] in the message is.
+        let marks: Vec<String> = self.dictated.drain(..).filter(|m| body_has_tag(&text, m.n)).map(|m| format!("‹{}›: {}", m.n, m.what)).collect();
+        if !marks.is_empty() {
+            context.push_str(&format!(
+                "\n\n<dictation>\nThe human spoke this message while annotating. Its ‹N› tags are where they drew while talking; ↳“passage” followed by words is a comment they typed on that passage at that point. The marks:\n{}\nThe ink itself is in the images above.\n</dictation>",
+                marks.join("\n")
+            ));
+        }
         let human_changes = human_changes + code_news;
         let mut body = if text.trim().is_empty() {
             "(No typed message: look at what I drew or marked on the page or the code.)".to_owned()
@@ -2128,7 +2162,7 @@ impl Pad {
                     self.jev_pending = None;
                     eprintln!("jev: verdict {probability:?} {error:?}");
                     match (probability, error) {
-                        (Some(p), _) if p >= 0.6 && !self.pen_down && !self.agent_busy => {
+                        (Some(p), _) if p >= 0.6 && !self.pen_down && !self.agent_busy && matches!(self.voice, Voice::Idle) => {
                             self.send(String::new(), None);
                         }
                         (_, Some(e)) => self.toast(format!("Pause detection: {e}")),
@@ -3128,8 +3162,14 @@ impl Pad {
                     } else {
                         self.thread = None;
                         self.sel_from = None;
-                        self.editor.mode = Mode::Insert;
-                        self.send(text, Some(("an earlier message in this thread".into(), c.excerpt)));
+                        // Dictating: the comment joins the transcript where it was made.
+                        if let Some(d) = self.dictation.as_mut().filter(|_| matches!(self.voice, Voice::Recording(_))) {
+                            d.note(c.excerpt, text);
+                            self.toast("Comment added to the dictation");
+                        } else {
+                            self.editor.mode = Mode::Insert;
+                            self.send(text, Some(("an earlier message in this thread".into(), c.excerpt)));
+                        }
                     }
                 }
                 vim::Outcome::Quit => self.comment = None,
@@ -3275,7 +3315,7 @@ impl Pad {
         }
         // Esc while dictating: throw the recording away.
         if matches!(self.voice, Voice::Recording(_)) && ks.key == "escape" {
-            let _ = std::process::Command::new("voxtype").args(["record", "cancel"]).output();
+            self.dictation = None;
             self.voice = Voice::Idle;
             self.toast("Recording dropped");
             cx.notify();
@@ -4197,16 +4237,24 @@ impl Pad {
                 dirty = true;
             }
         }
-        // A transcript back from voxtype: into the composer.
-        if let Some(result) = self.voice_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.voice_rx = None;
-            self.voice = Voice::Idle;
-            match result {
-                Ok(text) if !text.trim().is_empty() => self.insert_dictation(&text),
-                Ok(_) => self.toast("Didn't catch anything"),
-                Err(e) => self.toast(e),
+        // The dictation: take transcribed pieces; once stopped and all in, into the composer.
+        if let Some(session) = self.dictation.as_mut() {
+            session.poll();
+            if session.finished() {
+                let session = self.dictation.take().unwrap();
+                let (text, error) = session.transcript();
+                self.voice = Voice::Idle;
+                self.dictated.extend(session.marks.iter().cloned());
+                if let Some(e) = error {
+                    self.toast(e);
+                }
+                if text.trim().is_empty() {
+                    self.toast("Didn't catch anything");
+                } else {
+                    self.insert_dictation(&text);
+                }
+                dirty = true;
             }
-            dirty = true;
         }
         // The recording's clock, once a second.
         if let Voice::Recording(since) = self.voice {
@@ -4343,6 +4391,7 @@ impl Pad {
         // ask Jev whether this pause deserves an answer. No pen ink, no call.
         if self.listen
             && self.pen_new_ink
+            && matches!(self.voice, Voice::Idle)
             && !self.pen_down
             && !self.code_pen
             && !self.agent_busy
@@ -4385,6 +4434,47 @@ impl Pad {
             self.toast(format!("Could not save: {e}"));
         }
     }
+}
+
+/// Whether a message still has a dictation's `[mark N]` tag.
+fn body_has_tag(text: &str, n: usize) -> bool {
+    text.contains(&dictation::mark_tag(n))
+}
+
+/// Text with a dictation's tags drawn as tags: ‹1› as a terracotta pill, ↳“passage” greyed on a tint.
+/// Only colour and background change, never the font, so the editor's cursor stays where it was measured.
+fn tag_runs(text: &str, base: &Font, color: u32) -> Vec<TextRun> {
+    let plain = |len: usize| plain_run(len, base.clone(), color);
+    let styled = |len: usize, fg: u32, bg: gpui::Rgba| TextRun { background_color: Some(bg.into()), ..plain_run(len, base.clone(), fg) };
+    let mut runs = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mark = rest.find('‹').filter(|&i| rest[i..].find('›').is_some_and(|j| rest[i + '‹'.len_utf8()..i + j].chars().all(|c| c.is_ascii_digit()) && j > '‹'.len_utf8()));
+        let note = rest.find(dictation::NOTE).filter(|&i| rest[i..].starts_with(&format!("{}“", dictation::NOTE)) && rest[i..].find('”').is_some());
+        let next = match (mark, note) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let Some(at) = next else {
+            runs.push(plain(rest.len()));
+            break;
+        };
+        if at > 0 {
+            runs.push(plain(at));
+        }
+        let tail = &rest[at..];
+        let len = if Some(at) == mark {
+            let len = tail.find('›').unwrap() + '›'.len_utf8();
+            runs.push(styled(len, p().paper, rgb(p().terra)));
+            len
+        } else {
+            let len = tail.find('”').unwrap() + '”'.len_utf8();
+            runs.push(styled(len, p().muted, tint(p().accent, 0x1c)));
+            len
+        };
+        rest = &tail[len..];
+    }
+    runs
 }
 
 /// Jev rejects large images: fit the longest side in 1024 px, dimensions a
@@ -4566,7 +4656,15 @@ fn editor_view(
     }
     for &(li, start, end) in rows {
         let s: String = editor.lines[li][start..end].iter().collect();
-        text = text.child(div().h(zp(EDITOR_LH)).whitespace_nowrap().child(if s.is_empty() { " ".to_owned() } else { s }));
+        let row = div().h(zp(EDITOR_LH)).whitespace_nowrap();
+        text = text.child(if s.is_empty() {
+            row.child(" ".to_owned())
+        } else if s.contains('‹') || s.contains(dictation::NOTE) {
+            let runs = tag_runs(&s, &font(sans()), p().ink);
+            row.child(StyledText::new(s).with_runs(runs))
+        } else {
+            row.child(s)
+        });
     }
     if editor.lines.len() == 1 && editor.is_empty() && mode == Mode::Insert && !placeholder.is_empty() {
         text = text.child(
@@ -5285,8 +5383,8 @@ impl Pad {
                         body = body.child(if line.trim().is_empty() {
                             row.into_any_element()
                         } else {
-                            let run = plain_run(line.len(), font(sans()), p().ink2);
-                            self.anchored(a, row.child(self.text_el(a, line.to_owned(), vec![run], None)))
+                            let runs = tag_runs(line, &font(sans()), p().ink2);
+                            self.anchored(a, row.child(self.text_el(a, line.to_owned(), runs, None)))
                         });
                     }
                 }
@@ -5728,7 +5826,16 @@ impl Pad {
         let (bg, label): (u32, Option<String>) = match self.voice {
             Voice::Recording(since) => {
                 let s = since.elapsed().as_secs();
-                (0xd33f3f, Some(format!("{}:{:02}  tap to stop", s / 60, s % 60)))
+                let (marks, notes) = self.dictation.as_ref().map_or((0, 0), |d| (d.marks.len(), d.notes()));
+                let mut label = format!("{}:{:02}", s / 60, s % 60);
+                if marks > 0 {
+                    label.push_str(&format!(" · {marks} mark{}", if marks == 1 { "" } else { "s" }));
+                }
+                if notes > 0 {
+                    label.push_str(&format!(" · {notes} note{}", if notes == 1 { "" } else { "s" }));
+                }
+                label.push_str("  tap to stop");
+                (0xd33f3f, Some(label))
             }
             Voice::Transcribing => (p().muted, Some("transcribing…".to_owned())),
             Voice::Idle => (p().fab, None),
@@ -6980,6 +7087,31 @@ impl Render for Pad {
                 );
             }
         }
+        // Badges on marks made while dictating, so the ‹N› tags can be told apart: pinned just above and
+        // left of where each mark began, so they stay put as strokes join it.
+        let live: Vec<&dictation::Mark> = self.dictation.iter().flat_map(|d| d.marks.iter()).chain(self.dictated.iter()).collect();
+        for m in live {
+            let Some((x, y)) = m.at else { continue };
+            if y < scroll - 40.0 || y > scroll + h / z + 40.0 {
+                continue;
+            }
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(w / 2.0 + x * z - 20.0))
+                    .top(px((y - scroll) * z - 16.0))
+                    .px(px(5.0))
+                    .h(px(15.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(p().terra))
+                    .flex()
+                    .items_center()
+                    .font_family(sans())
+                    .text_size(px(10.5))
+                    .text_color(rgb(p().paper))
+                    .child(m.n.to_string()),
+            );
+        }
         for note in self.nb.notes.iter().filter(|n| n.y > scroll - 200.0 && n.y < scroll + h / z) {
             root = root.child(note_el(note, w / 2.0 + note.x * z, (note.y - scroll) * z));
         }
@@ -7361,6 +7493,24 @@ mod tests {
         assert_eq!(last_char("héllo"), 5);
         assert_eq!(next_char("héllo", 1), 3);
         assert_eq!(prev_char("héllo", 3), 1);
+    }
+
+    #[test]
+    fn dictation_tags_become_runs() {
+        let text = "so ‹1› here ↳“a passage” why? ‹x› ‹2";
+        let runs = tag_runs(text, &font(sans()), p().ink);
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
+        let tagged: Vec<&str> = {
+            let mut at = 0;
+            runs.iter()
+                .filter_map(|r| {
+                    let piece = &text[at..at + r.len];
+                    at += r.len;
+                    r.background_color.is_some().then_some(piece)
+                })
+                .collect()
+        };
+        assert_eq!(tagged, vec!["‹1›", "↳“a passage”"]);
     }
 
     #[test]

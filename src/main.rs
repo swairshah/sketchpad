@@ -3,6 +3,7 @@ mod bridge;
 mod code;
 mod cli;
 mod diff;
+mod dictation;
 mod durable;
 mod export;
 mod fonts;
