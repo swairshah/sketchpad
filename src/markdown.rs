@@ -35,7 +35,26 @@ pub struct Rich {
 impl Rich {
     fn push(&mut self, text: &str, span: Span) {
         let start = self.text.len();
-        self.text.push_str(text);
+        if span.code {
+            self.text.push_str(text);
+        } else {
+            // Prose uses typographic single quotes. Keep ASCII quotes in code, where
+            // changing a character would change what the snippet says.
+            let mut chars = text.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\'' {
+                    let before = self.text.chars().next_back();
+                    let after = chars.peek().copied();
+                    let opens_quote = after.is_some_and(char::is_alphanumeric)
+                        && before.is_none_or(|p| {
+                            p.is_whitespace() || matches!(p, '(' | '[' | '{' | '—' | '–')
+                        });
+                    self.text.push(if opens_quote { '‘' } else { '’' });
+                } else {
+                    self.text.push(c);
+                }
+            }
+        }
         if span != Span::default() {
             self.spans.push((start..self.text.len(), span));
         }
@@ -536,6 +555,17 @@ mod tests {
             card.draw_pixmap(0, 0, fig.as_ref(), &Default::default(), Default::default(), None);
             card.save_png(out).unwrap();
         }
+    }
+
+    #[test]
+    fn prose_uses_curly_apostrophes_but_code_does_not() {
+        let blocks = parse("It's 'smart', but `it's code`.");
+        let Block::Paragraph(rich) = &blocks[0] else {
+            panic!("expected paragraph")
+        };
+        assert_eq!(rich.text, "It’s ‘smart’, but it's code.");
+        let code = rich.spans.iter().find(|(_, span)| span.code).unwrap();
+        assert_eq!(&rich.text[code.0.clone()], "it's code");
     }
 
     #[test]
