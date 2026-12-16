@@ -11,6 +11,7 @@ mod ink;
 mod input;
 mod ipc;
 mod markdown;
+mod motion;
 mod notebook;
 mod recording_cue;
 mod terminal;

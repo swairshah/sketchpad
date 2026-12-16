@@ -3,7 +3,7 @@
 
 use std::{sync::mpsc::Sender, thread};
 
-use evdev::{AbsoluteAxisCode, Device, EventSummary, KeyCode, SynchronizationCode};
+use evdev::{AbsoluteAxisCode, AttributeSetRef, Device, EventSummary, KeyCode, PropType, SynchronizationCode};
 
 #[derive(Debug)]
 pub enum InputEvent {
@@ -18,7 +18,7 @@ pub enum InputEvent {
     },
     /// Normalized positions of all fingers currently on the glass, and whether any contact
     /// looks like a palm (flagged so by the touchscreen, or too big for a fingertip).
-    Touch { contacts: Vec<(f32, f32)>, palm: bool },
+    Touch { at: std::time::SystemTime, contacts: Vec<(f32, f32)>, palm: bool },
     Error(String),
 }
 
@@ -108,27 +108,29 @@ fn pen_loop(sender: Sender<InputEvent>) {
     }
 }
 
+// Touchpads also report absolute multitouch positions. Only direct devices
+// map those coordinates to the display, regardless of name or discovery order.
+fn is_touchscreen(props: &AttributeSetRef<PropType>, axes: &AttributeSetRef<AbsoluteAxisCode>) -> bool {
+    props.contains(PropType::DIRECT)
+        && axes.contains(AbsoluteAxisCode::ABS_MT_POSITION_X)
+        && axes.contains(AbsoluteAxisCode::ABS_MT_POSITION_Y)
+}
+
 fn touch_loop(sender: Sender<InputEvent>) {
     let Some((_, mut device)) = evdev::enumerate().find(|(_, d)| {
-        let multitouch = d
-            .supported_absolute_axes()
-            .is_some_and(|a| a.contains(AbsoluteAxisCode::ABS_MT_POSITION_X));
-        let stylus = d
-            .supported_keys()
-            .is_some_and(|k| k.contains(KeyCode::BTN_TOOL_PEN));
-        let touchpad = d
-            .supported_keys()
-            .is_some_and(|k| k.contains(KeyCode::BTN_TOOL_FINGER))
-            && d.name()
-                .is_some_and(|n| n.to_ascii_lowercase().contains("touchpad"));
-        multitouch && !stylus && !touchpad
+        d.supported_absolute_axes().is_some_and(|axes| is_touchscreen(d.properties(), axes))
     }) else {
-        return; // no touchscreen: fingers simply do nothing
+        let _ = sender.send(InputEvent::Error("No accessible touchscreen found".into()));
+        return;
     };
+    if std::env::var_os("SKETCHPAD_DEBUG").is_some() {
+        eprintln!("touchscreen: {:?}", device.name());
+    }
     let (Some(ax), Some(ay)) = (
         Axis::of(&device, AbsoluteAxisCode::ABS_MT_POSITION_X),
         Axis::of(&device, AbsoluteAxisCode::ABS_MT_POSITION_Y),
     ) else {
+        let _ = sender.send(InputEvent::Error("Cannot read touchscreen axes".into()));
         return;
     };
 
@@ -152,6 +154,7 @@ fn touch_loop(sender: Sender<InputEvent>) {
     let mut slot = 0usize;
     loop {
         let Ok(events) = device.fetch_events() else {
+            let _ = sender.send(InputEvent::Error("Touchscreen disconnected".into()));
             return;
         };
         for event in events {
@@ -191,12 +194,33 @@ fn touch_loop(sender: Sender<InputEvent>) {
                             eprintln!("touch: {} palm={palm}", sizes.join(" "));
                         }
                     }
-                    if sender.send(InputEvent::Touch { contacts, palm }).is_err() {
+                    if sender.send(InputEvent::Touch { at: event.timestamp(), contacts, palm }).is_err() {
                         return;
                     }
                 }
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evdev::AttributeSet;
+
+    #[test]
+    fn direct_screen_wins_over_multitouch_trackpads() {
+        let mut axes = AttributeSet::new();
+        axes.insert(AbsoluteAxisCode::ABS_MT_POSITION_X);
+        axes.insert(AbsoluteAxisCode::ABS_MT_POSITION_Y);
+        let mut pad = AttributeSet::new();
+        pad.insert(PropType::POINTER);
+        pad.insert(PropType::BUTTONPAD);
+        let mut screen = AttributeSet::new();
+        screen.insert(PropType::DIRECT);
+        assert!(!is_touchscreen(&pad, &axes));
+        assert!(is_touchscreen(&screen, &axes));
+        assert!(!is_touchscreen(&screen, &AttributeSet::new()));
     }
 }

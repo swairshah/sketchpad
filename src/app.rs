@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::mpsc::{Receiver, Sender},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use gpui::{
@@ -225,8 +225,7 @@ struct Gesture {
     fab: Option<(f32, f32)>,
     /// A finger drawing (one contact that started on paper).
     inking: bool,
-    last_at: Instant,
-    velocity: f32,
+    contacts: usize,
     /// Started on a button: a tap, never ink.
     on_chrome: bool,
 }
@@ -335,6 +334,8 @@ pub struct Pad {
     scroll_target: Option<f32>,
     /// Fling velocity after a finger scroll (px/s), decaying.
     momentum: f32,
+    motion: crate::motion::Motion,
+    pad_last: Option<(Instant, SystemTime)>,
     last_tick: Instant,
     follow: bool,
     measured: Rc<RefCell<Measured>>,
@@ -607,6 +608,8 @@ impl Pad {
             scroll: 0.0,
             scroll_target: None,
             momentum: 0.0,
+            motion: Default::default(),
+            pad_last: None,
             last_tick: Instant::now(),
             follow: true,
             measured: Rc::new(RefCell::new(Measured::default())),
@@ -2683,6 +2686,10 @@ impl Pad {
                     }
                     return true;
                 }
+                if touching {
+                    self.momentum = 0.0;
+                    self.pad_last = None;
+                }
                 let (x, y) = self.map_input(x, y);
                 // The notebook list is open: the pen picks a row, or closes it; it doesn't ink.
                 if self.notebooks.is_some() && touching && !self.pen_down && self.hit(x, y).is_none() {
@@ -2759,14 +2766,14 @@ impl Pad {
                 }
                 true
             }
-            InputEvent::Touch { contacts, palm } => self.on_touch(contacts, palm, cx),
+            InputEvent::Touch { at, contacts, palm } => self.on_touch(at, contacts, palm, cx),
         }
     }
 
     /// Touch: one finger draws on the paper (or taps a button, or drags the
     /// floating button); two fingers scroll. Ignored while the pen hovers,
     /// so a resting palm never draws.
-    fn on_touch(&mut self, contacts: Vec<(f32, f32)>, palm: bool, cx: &mut Context<Self>) -> bool {
+    fn on_touch(&mut self, at: SystemTime, contacts: Vec<(f32, f32)>, palm: bool, cx: &mut Context<Self>) -> bool {
         if self.config.is_some() {
             self.gesture = None;
             return false;
@@ -2840,6 +2847,9 @@ impl Pad {
                 }
                 let on_chrome = on_fab || self.is_chrome(first.0, first.1) || self.notebooks.is_some();
                 let inking = n == 1 && !on_chrome && self.finger_draw;
+                self.momentum = 0.0;
+                self.pad_last = None;
+                self.motion.start(at);
                 self.gesture = Some(Gesture {
                     start: Instant::now(),
                     start_pos: first,
@@ -2849,8 +2859,7 @@ impl Pad {
                     fab: on_fab.then_some((fab.x + fab.w / 2.0, fab.y + fab.h / 2.0)),
                     inking,
                     on_chrome,
-                    last_at: Instant::now(),
-                    velocity: 0.0,
+                    contacts: n,
                 });
                 // A finger held on the send button: a long press records.
                 if n == 1 && self.hit(first.0, first.1) == Some(Action::SendButton) {
@@ -2878,8 +2887,9 @@ impl Pad {
                 self.end();
                 return true;
             }
-            if (g.max_contacts >= 2 || !self.finger_draw) && g.last_at.elapsed() < Duration::from_millis(80) && g.velocity.abs() > 250.0 {
-                self.momentum = g.velocity.clamp(-4000.0, 4000.0);
+            let speed = self.motion.touch_release(at);
+            if (g.max_contacts >= 2 || !self.finger_draw) && speed != 0.0 {
+                self.momentum = speed / self.zoom;
                 return true;
             }
             if g.fab.is_some() {
@@ -2916,11 +2926,22 @@ impl Pad {
             let g = self.gesture.as_mut().unwrap();
             g.last = c;
             g.max_contacts = n;
+            g.contacts = n;
+            self.motion.start(at);
             return true;
         }
         let g = self.gesture.as_mut().unwrap();
         g.max_contacts = g.max_contacts.max(n);
         g.moved = g.moved.max((c.0 - g.start_pos.0).hypot(c.1 - g.start_pos.1));
+        // Adding or lifting a finger shifts the centroid without moving the paper.
+        if n != g.contacts && g.fab.is_none() {
+            if n > g.contacts {
+                self.motion.start(at);
+            }
+            g.contacts = n;
+            g.last = c;
+            return true;
+        }
         let dy = c.1 - g.last.1;
         g.last = c;
         if g.inking {
@@ -2938,10 +2959,7 @@ impl Pad {
         }
         // Two fingers scroll; one does too when only the pen draws.
         if (n >= 2 || !self.finger_draw) && g.fab.is_none() && dy.abs() > 0.0 {
-            let elapsed = g.last_at.elapsed().as_secs_f32().max(0.004);
-            let v = -dy / self.zoom / elapsed;
-            g.velocity = g.velocity * 0.6 + v * 0.4;
-            g.last_at = Instant::now();
+            self.motion.drag(at, -dy);
             self.scroll_by(-dy / self.zoom);
             return true;
         }
@@ -4142,6 +4160,15 @@ impl Pad {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.05);
         self.last_tick = now;
+        // GPUI on Wayland sends pixel deltas without an end phase.
+        if let Some((last, at)) = self.pad_last {
+            if now.duration_since(last) >= Duration::from_millis(24) {
+                self.pad_last = None;
+                if self.scroll_target.is_none() && !self.pen_down && self.gesture.is_none() {
+                    self.momentum = self.motion.release(at) / self.zoom;
+                }
+            }
+        }
         let mut dirty = self.animate();
         if let Some(side) = &self.side {
             let sliding = side.since.elapsed().as_secs_f32() < SIDE_SLIDE + 0.05;
@@ -4298,8 +4325,8 @@ impl Pad {
             dirty = true;
         } else if self.momentum.abs() > 15.0 {
             let max = self.max_scroll().max(self.scroll);
-            self.scroll = (self.scroll + self.momentum * dt).clamp(0.0, max);
-            self.momentum *= (-dt * 3.5).exp();
+            let dy = crate::motion::coast(&mut self.momentum, dt);
+            self.scroll = (self.scroll + dy).clamp(0.0, max);
             if self.scroll <= 0.0 || self.scroll >= max {
                 self.momentum = 0.0;
             }
@@ -6687,7 +6714,20 @@ impl Render for Pad {
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| this.on_key(e, window, cx)))
             .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
                 let d = e.delta.pixel_delta(px(40.0));
-                this.glide_by(-f32::from(d.y) / this.zoom);
+                let dy = -f32::from(d.y);
+                if matches!(e.delta, gpui::ScrollDelta::Pixels(_)) {
+                    if this.gesture.is_some() || this.pen_down { return; }
+                    let at = SystemTime::now();
+                    if this.pad_last.is_none() {
+                        this.motion.start(at);
+                    }
+                    this.motion.drag(at, dy);
+                    this.pad_last = Some((Instant::now(), at));
+                    this.scroll_by(dy / this.zoom);
+                } else {
+                    this.pad_last = None;
+                    this.glide_by(dy / this.zoom);
+                }
                 cx.notify();
             }))
             .on_mouse_down(
