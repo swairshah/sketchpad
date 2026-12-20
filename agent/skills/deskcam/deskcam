@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Look at the desk through the deskcam service. Standard library only.
+
+  deskcam status                  is the service up, is the camera giving frames
+  deskcam look [--small]          save the current frame, print its path
+  deskcam wait [--timeout 90] [--settle 3] [--small]
+                                  block until the desk has moved and gone still again,
+                                  then save a frame and print its path
+  deskcam page                    text of the page being written (deskcam's own OCR)
+  deskcam writing [--from -2h]    new text over a time range
+  deskcam start | stop            start or stop the service on the camera machine
+
+Environment: DESKCAM_URL (default http://swair-macbook:8770),
+DESKCAM_SSH (default swairshah@swair-macbook), DESKCAM_DIR (default ~/.cache/deskcam),
+DESKCAM_INTERRUPT (optional: a file the host creates to end a `wait` early; `wait` removes it
+and prints `interrupted`. Sketchpad's notebook agent sets it so a message from the human cuts
+a wait short.)
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+URL = os.environ.get("DESKCAM_URL", "http://swair-macbook:8770").rstrip("/")
+SSH = os.environ.get("DESKCAM_SSH", "swairshah@swair-macbook")
+DIR = os.path.expanduser(os.environ.get("DESKCAM_DIR", "~/.cache/deskcam"))
+STATE = os.path.join(DIR, "state.json")
+INTERRUPT = os.environ.get("DESKCAM_INTERRUPT")
+KEEP = 20  # frames left on disk
+
+
+class Problem(Exception):
+    pass
+
+
+def get(path, timeout=10):
+    try:
+        with urllib.request.urlopen(URL + path, timeout=timeout) as res:
+            return res.read()
+    except urllib.error.HTTPError as err:
+        body = err.read().decode("utf-8", "replace")
+        try:
+            body = json.loads(body).get("error", body)
+        except ValueError:
+            pass
+        raise Problem(f"deskcam said {err.code}: {body.strip()[:200]}")
+    except OSError:
+        raise Problem(f"unreachable: no deskcam service at {URL}. Run `deskcam start`, or check that the camera machine is awake and on the tailnet.")
+
+
+def status():
+    return json.loads(get("/status", 5))
+
+
+def camera_problem(st):
+    if st.get("camera_stalled") or not st.get("camera_alive") or (st.get("seconds_since_frame") or 0) > 20:
+        return "no frames: the service is up but the camera is giving it nothing. macOS holds the camera back while that Mac's screen is locked; unlock it."
+    return None
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def snapshot(small):
+    data = get("/snapshot" + ("?size=small" if small else ""), 30)
+    os.makedirs(DIR, exist_ok=True)
+    now = time.time()
+    path = os.path.join(DIR, time.strftime("desk-%Y%m%d-%H%M%S", time.localtime(now)) + f"-{int(now * 1000) % 1000:03d}.jpg")
+    with open(path, "wb") as f:
+        f.write(data)
+    with open(STATE, "w") as f:
+        json.dump({"looked": now, "path": path}, f)
+    old = sorted(n for n in os.listdir(DIR) if n.startswith("desk-") and n.endswith(".jpg"))
+    for name in old[:-KEEP]:
+        os.remove(os.path.join(DIR, name))
+    return path
+
+
+def cmd_status(_):
+    st = status()
+    problem = camera_problem(st)
+    if problem:
+        raise Problem(problem)
+    since = st.get("seconds_since_motion")
+    still = "no movement seen yet" if since is None else f"still for {since:.0f} s"
+    print(f"ok: camera is giving frames; {still}; page {st.get('current_page') or 'none'}")
+
+
+def cmd_look(args):
+    problem = camera_problem(status())
+    if problem:
+        raise Problem(problem)
+    print(snapshot(args.small))
+
+
+def cmd_wait(args):
+    looked = load_state().get("looked", 0)
+    moved = not looked  # never looked: whatever is there is new
+    deadline = time.time() + args.timeout
+    while True:
+        if interrupted():
+            print("interrupted: the human sent you a message; answer it")
+            return
+        st = status()
+        problem = camera_problem(st)
+        if problem:
+            raise Problem(problem)
+        now = time.time()
+        since = st.get("seconds_since_motion")
+        # Movement after the last frame was taken, including while nobody was waiting.
+        if since is not None and since < now - looked - 0.5:
+            moved = True
+        if moved and (since is None or since >= args.settle):
+            print("settled " + snapshot(args.small))
+            return
+        if now >= deadline:
+            print("moving: the desk has not gone still yet" if moved else "quiet: nothing has moved since the last look")
+            return
+        time.sleep(1)
+
+
+def interrupted():
+    """Whether the host asked this wait to end (see DESKCAM_INTERRUPT). Takes the request."""
+    if not INTERRUPT:
+        return False
+    try:
+        os.remove(INTERRUPT)
+        return True
+    except OSError:
+        return False
+
+
+def cmd_page(_):
+    sys.stdout.write(get("/page").decode("utf-8", "replace"))
+
+
+def cmd_writing(args):
+    query = urllib.parse.urlencode({"from": getattr(args, "from")})
+    sys.stdout.write(get("/writing?" + query).decode("utf-8", "replace"))
+
+
+# macOS gives camera frames only to what Terminal starts, not to what ssh starts.
+START = r"""
+cd ~/deskcam || exit 1
+printf '#!/bin/zsh\nexec ~/deskcam/deskcam.sh start\n' > /tmp/deskcam-skill.command
+chmod +x /tmp/deskcam-skill.command
+open -g -a Terminal /tmp/deskcam-skill.command
+"""
+
+
+def ssh(script):
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", SSH, script]
+    done = subprocess.run(cmd, capture_output=True, text=True)
+    if done.returncode:
+        raise Problem(f"ssh to {SSH} failed: {(done.stderr or done.stdout).strip()[:200]}")
+    return done.stdout.strip()
+
+
+def cmd_start(_):
+    try:
+        status()
+        print("already running")
+        return
+    except Problem:
+        pass
+    ssh(START)
+    for _ in range(25):
+        time.sleep(1)
+        try:
+            status()
+            print("started")
+            return
+        except Problem:
+            pass
+    raise Problem("started it, but it is not answering. On the camera machine: ~/deskcam/deskcam.sh logs")
+
+
+def cmd_stop(_):
+    print(ssh("~/deskcam/deskcam.sh stop"))
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="deskcam", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status").set_defaults(run=cmd_status)
+    look = sub.add_parser("look")
+    look.add_argument("--small", action="store_true", help="the 1024 px frame")
+    look.set_defaults(run=cmd_look)
+    wait = sub.add_parser("wait")
+    wait.add_argument("--timeout", type=float, default=90, help="seconds before giving up (default 90)")
+    wait.add_argument("--settle", type=float, default=3, help="seconds of stillness that count as a pause (default 3)")
+    wait.add_argument("--small", action="store_true", help="the 1024 px frame")
+    wait.set_defaults(run=cmd_wait)
+    sub.add_parser("page").set_defaults(run=cmd_page)
+    writing = sub.add_parser("writing")
+    writing.add_argument("--from", default="-2h", help="ISO time, epoch, or relative like -30m (default -2h)")
+    writing.set_defaults(run=cmd_writing)
+    sub.add_parser("start").set_defaults(run=cmd_start)
+    sub.add_parser("stop").set_defaults(run=cmd_stop)
+    # A relative time such as -2h looks like an option to argparse unless it is joined to --from.
+    argv = sys.argv[1:]
+    for i in range(len(argv) - 1):
+        if argv[i] == "--from":
+            argv[i:i + 2] = ["--from=" + argv[i + 1]]
+            break
+    args = parser.parse_args(argv)
+    try:
+        args.run(args)
+    except Problem as problem:
+        print(problem, file=sys.stderr)
+        sys.exit(2)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

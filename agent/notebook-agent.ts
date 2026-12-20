@@ -17,7 +17,7 @@
 //                  {"type":"verdict","requestId":"…","probability":0.8}    Jev's answer (or "error")
 //                  {"type":"error","message":"…"}
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -27,7 +27,8 @@ import { createAgentSessionServices } from "@earendil-works/pi-coding-agent";
 import { createRegistry, defineExtension, defineTool, Harness, section, watchEvents } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { CodingTools } from "@earendil-works/pi-durable/tools";
+import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
+import { createCodingTools } from "@earendil-works/pi-durable/tools";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -43,6 +44,9 @@ for (const file of [join(import.meta.dirname, "..", ".env"), join(process.env.SK
 const DATA = process.env.SKETCHPAD_DATA ?? join(homedir(), ".local/share/sketchpad");
 const WORKSPACE = join(DATA, "workspace");
 mkdirSync(WORKSPACE, { recursive: true });
+// The deskcam skill's `wait` ends early when this file appears: the human wrote while the agent watched the desk.
+const DESK_INTERRUPT = join(DATA, "deskcam-interrupt");
+process.env.DESKCAM_INTERRUPT = DESK_INTERRUPT;
 
 function emit(message: Record<string, unknown>): void {
 	process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -539,7 +543,7 @@ const browserCloseTool = defineTool({
 // optional NOTEBOOK.md beside it adapts a third-party skill to the notebook without editing the original: its body
 // is appended, and a description in its frontmatter replaces the original's.
 
-type Skill = { name: string; description: string; body: string };
+type Skill = { name: string; description: string; body: string; dir: string };
 
 function frontmatter(text: string): { meta: Record<string, string>; body: string } {
 	const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
@@ -565,6 +569,7 @@ function loadSkills(dir: string): Skill[] {
 			name: main.meta.name ?? entry.name,
 			description,
 			body: [main.body.trim(), local?.body.trim()].filter(Boolean).join("\n\n---\n\n"),
+			dir: join(dir, entry.name),
 		});
 	}
 	return skills.sort((a, b) => a.name.localeCompare(b.name));
@@ -579,7 +584,7 @@ const skillTool = defineTool({
 	async execute(args) {
 		const skill = SKILLS.find((s) => s.name === args.name);
 		if (!skill) throw new Error(`no skill named ${args.name}; available: ${SKILLS.map((s) => s.name).join(", ") || "none"}`);
-		return { output: [{ type: "text", text: skill.body }] };
+		return { output: [{ type: "text", text: `This skill's directory: ${skill.dir}\n\n${skill.body}` }] };
 	},
 });
 
@@ -617,7 +622,8 @@ function piDefaults(): { model?: { provider: string; modelId: string }; thinking
 async function main(): Promise<void> {
 	const models = (await createAgentSessionServices({ cwd: WORKSPACE })).modelRuntime;
 	const registry = createRegistry();
-	registry.install(CodingTools);
+	// read shrinks large images (photos, desk camera frames) to what the model takes instead of refusing them.
+	registry.install(createCodingTools({ images: await createNodePhotonImages() }));
 	registry.install(
 		defineExtension({
 			name: "notebook",
@@ -693,6 +699,10 @@ async function main(): Promise<void> {
 	let conv = root;
 	let stream = await watchEvents(harness, conv.id, context);
 	let busy = false;
+	// This run is watching the desk (the deskcam skill's wait loop): the human's messages steer it and cut the wait short.
+	let watchingDesk = false;
+	const clearDeskInterrupt = () => rmSync(DESK_INTERRUPT, { force: true });
+	clearDeskInterrupt();
 	// The assistant message being written, as text per content block.
 	let blocks: string[] | undefined;
 	const textOf = (content: unknown): string[] =>
@@ -707,8 +717,12 @@ async function main(): Promise<void> {
 					break;
 				case "run_end":
 					if (busy) emit({ type: "busy", busy: (busy = false) });
+					watchingDesk = false;
+					clearDeskInterrupt();
 					break;
 				case "message_start":
+					// A steered message reached the model: a wait that has not seen the interrupt yet need not end.
+					if ((event.message as { role: string }).role === "user") clearDeskInterrupt();
 					if ((event.message as { role: string }).role === "assistant") {
 						blocks = textOf((event.message as { content: unknown }).content);
 						partial();
@@ -736,6 +750,7 @@ async function main(): Promise<void> {
 				}
 				case "tool_execution_start": {
 					const name = (event as { toolName?: string }).toolName ?? (event as { name?: string }).name ?? "tool";
+					if (name === "bash" && /\bdeskcam\b.*\bwait\b/.test(String((event.args as { command?: unknown })?.command ?? ""))) watchingDesk = true;
 					if (name !== "sketch" && name !== "checkpoint" && name !== "code_mark" && name !== "skill_map") {
 						const args = event.args as Record<string, unknown>;
 						emit({ type: "tool", name, summary: String(
@@ -879,7 +894,13 @@ async function main(): Promise<void> {
 					const images = (message.images ?? []).map((i: { data: string; mimeType: string }) => ({ type: "image", data: i.data, mimeType: i.mimeType }));
 					const turn = message.text + "\n<timeline_turn>" + message.requestId + "</timeline_turn>";
 					const content = images.length ? [{ type: "text", text: turn }, ...images] : turn;
-					const submission = await conv.submit({ type: "input", content, requestId: message.requestId }, context);
+					// While the agent watches the desk its run never ends by itself, so a message must reach it mid-run.
+					const steer = busy && watchingDesk;
+					if (steer) writeFileSync(DESK_INTERRUPT, message.requestId);
+					const submission = await conv.submit(
+						{ type: "input", content, requestId: message.requestId, ...(steer ? { whenBusy: "steer" as const } : {}) },
+						context,
+					);
 					if (message.describe && images.length) void describeInk(message.requestId, images, message.typed ?? "");
 					void submission.wait(context).then((settled) => {
 						if (settled.status !== "done") { const s = settled as { reason?: string; detail?: string; error?: string }; emit({ type: "error", message: `not answered: ${s.reason ?? settled.status} ${s.detail ?? s.error ?? ""}`.trim() }); }
@@ -895,7 +916,7 @@ async function main(): Promise<void> {
 					void shouldRespond(message);
 					break;
 				case "abort":
-					await conv.abort(undefined, context);
+					await conv.abort(context);
 					break;
 				case "set_model": {
 					// Takes effect from the next request; a reply being written finishes on the old model.
