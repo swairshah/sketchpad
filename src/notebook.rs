@@ -3,7 +3,7 @@
 //! figures, free ink anywhere, and checkpoints. Saved as JSON on every change
 //! (debounced by the app), so it survives restarts like the agent does.
 
-use std::path::{Path, PathBuf};
+use std::{hash::{DefaultHasher, Hash, Hasher}, path::{Path, PathBuf}, time::SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -140,6 +140,11 @@ pub struct Notebook {
     /// The file it is kept in among the notebooks (notebook-<time>.json) while another one is open.
     #[serde(default)]
     pub file: Option<String>,
+    /// Content activity survives copying between notebook.json and the archive.
+    #[serde(default)]
+    pub last_activity: Option<SystemTime>,
+    #[serde(skip)]
+    pub(crate) content_hash: Option<u64>,
 }
 
 /// A notebook in the list: its file, title, how many messages, when last changed.
@@ -147,7 +152,8 @@ pub struct Entry {
     pub file: String,
     pub title: String,
     pub messages: usize,
-    pub modified: std::time::SystemTime,
+    pub modified: SystemTime,
+    pub open: bool,
 }
 
 /// What a notebook is about: its first message.
@@ -167,28 +173,42 @@ pub fn messages_in(blocks: &[Block]) -> usize {
     blocks.iter().filter(|b| matches!(b, Block::User { .. })).count()
 }
 
-/// The notebooks put away (not the one open), newest first.
-pub fn list() -> Vec<Entry> {
-    let Ok(dir) = std::fs::read_dir(data_dir()) else { return Vec::new() };
-    let mut out: Vec<Entry> = dir
+/// Include the live notebook at its normal position, even before its first save.
+pub fn list(open: &Notebook) -> Vec<Entry> {
+    list_in(&data_dir(), open)
+}
+
+fn list_in(dir: &Path, open: &Notebook) -> Vec<Entry> {
+    let mut out: Vec<Entry> = std::fs::read_dir(dir).into_iter().flatten()
         .flatten()
         .filter_map(|e| {
             let file = e.file_name().to_string_lossy().into_owned();
             if !(file.starts_with("notebook-") && file.ends_with(".json")) {
                 return None;
             }
-            let modified = e.metadata().and_then(|m| m.modified()).ok()?;
+            if open.file.as_ref() == Some(&file) {
+                return None;
+            }
             // Only what the list needs: the blocks.
             #[derive(Deserialize)]
             struct Head {
                 #[serde(default)]
                 blocks: Vec<Block>,
+                last_activity: Option<SystemTime>,
             }
             let head: Head = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
-            Some(Entry { file, title: title_of(&head.blocks), messages: messages_in(&head.blocks), modified })
+            let modified = head.last_activity.or_else(|| e.metadata().ok()?.modified().ok())?;
+            Some(Entry { file, title: title_of(&head.blocks), messages: messages_in(&head.blocks), modified, open: false })
         })
         .collect();
-    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out.push(Entry {
+        file: open.file.clone().unwrap_or_default(),
+        title: title_of(&open.blocks),
+        messages: messages_in(&open.blocks),
+        modified: open.last_activity.unwrap_or_else(SystemTime::now),
+        open: true,
+    });
+    out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.file.cmp(&b.file)));
     out
 }
 
@@ -285,7 +305,28 @@ impl Notebook {
             }
             nb.version = 2;
         }
+        // Migrate old files once, before any automatic save changes their mtime.
+        nb.last_activity = nb.last_activity.or_else(|| path.metadata().ok()?.modified().ok());
+        nb.content_hash = Some(nb.content_hash());
         nb
+    }
+
+    // Session IDs, side-panel state and editor navigation can all change on a
+    // read-only visit. Compare just the notebook content at save/list time.
+    fn content_hash(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        let content = (&self.blocks, &self.ink, &self.notes, &self.checkpoints, &self.draft,
+                       self.skills.as_ref().map(|m| (&m.topic, &m.skills)));
+        serde_json::to_vec(&content).expect("serializable notebook content").hash(&mut h);
+        h.finish()
+    }
+
+    pub fn update_activity(&mut self) {
+        let hash = self.content_hash();
+        if self.content_hash != Some(hash) {
+            self.last_activity = Some(SystemTime::now());
+            self.content_hash = Some(hash);
+        }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -303,5 +344,47 @@ impl Notebook {
             Some(Block::Agent { parts, done: false, .. }) => Some(parts),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn visiting_and_resaving_does_not_promote_an_old_notebook() {
+        let dir = std::env::temp_dir().join(format!("sketchpad-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("notebook-old.json");
+        let new = dir.join("notebook-new.json");
+        let mut nb = Notebook { version: 2, draft: "original".into(), ..Notebook::default() };
+        nb.save(&old).unwrap();
+        // Older versions only had file modification times.
+        let modified = UNIX_EPOCH + Duration::from_secs(1000);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(modified).unwrap();
+        nb.last_activity = Some(modified + Duration::from_secs(100));
+        nb.save(&new).unwrap();
+
+        let mut opened = Notebook::load(&old);
+        opened.file = Some("notebook-old.json".into());
+        opened.conversation = Some("session".into());
+        opened.update_activity();
+        opened.save(&old).unwrap();
+        let entries = list_in(&dir, &opened);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].file, "notebook-new.json");
+        assert!(entries[1].open);
+        assert_eq!(entries[1].modified, modified);
+
+        let mut newer = Notebook::load(&new);
+        newer.file = Some("notebook-new.json".into());
+        assert_eq!(list_in(&dir, &newer)[1].modified, modified);
+        opened.draft.push_str(" edited");
+        opened.update_activity();
+        assert!(list_in(&dir, &opened)[0].open);
+        opened.save(&old).unwrap();
+        assert_eq!(list_in(&dir, &newer)[0].file, "notebook-old.json");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

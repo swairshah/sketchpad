@@ -154,8 +154,7 @@ struct CodeAsk {
     excerpt: String,
 }
 
-/// The list of notebooks (left), while it is open: the ones put away, and the selected row
-/// (0 is "new notebook", 1 the open one, then `entries`).
+/// Row zero creates a notebook. The remaining rows index entries starting at one.
 struct NotebookList {
     entries: Vec<notebook::Entry>,
     sel: usize,
@@ -4079,14 +4078,13 @@ impl Pad {
     fn toggle_notebooks(&mut self) {
         self.notebooks = match self.notebooks {
             Some(_) => None,
-            None => Some(NotebookList { entries: self.other_notebooks(), sel: 1, confirm: None }),
+            None => {
+                self.nb.update_activity();
+                let entries = notebook::list(&self.nb);
+                let sel = entries.iter().position(|e| e.open).unwrap_or(0) + 1;
+                Some(NotebookList { entries, sel, confirm: None })
+            }
         };
-    }
-
-    /// The notebooks in the list besides the open one (its own file, if it has one, is not listed twice).
-    fn other_notebooks(&self) -> Vec<notebook::Entry> {
-        let open = self.nb.file.clone();
-        notebook::list().into_iter().filter(|e| Some(&e.file) != open.as_ref()).collect()
     }
 
     /// The × on a row (or x / d): ask first.
@@ -4107,7 +4105,8 @@ impl Pad {
         let dir = notebook::data_dir();
         let trash = dir.join("trash");
         let _ = std::fs::create_dir_all(&trash);
-        let file = if row == 1 {
+        let Some(entry) = self.notebooks.as_ref().and_then(|l| l.entries.get(row - 1)) else { return };
+        if entry.open {
             if self.agent_busy {
                 return self.toast("Wait for the reply (or :stop it) before deleting this notebook");
             }
@@ -4117,23 +4116,18 @@ impl Pad {
             let _ = std::fs::remove_file(dir.join(&name));
             // The next notebook in the list takes its place (a new one only when none is left), and this
             // one is not put back in the list on the way out.
-            let next = self.notebooks.as_ref().and_then(|l| l.entries.first()).map(|e| e.file.clone());
+            let next = self.notebooks.as_ref().and_then(|l| l.entries.iter().find(|e| !e.open)).map(|e| e.file.clone());
             self.nb = Notebook { version: 2, ..Notebook::default() };
             self.switch_notebook(next);
             self.toast(format!("Deleted “{title}”"));
             return;
-        } else {
-            match self.notebooks.as_ref().and_then(|l| l.entries.get(row - 2)) {
-                Some(e) => (e.file.clone(), e.title.clone()),
-                None => return,
-            }
-        };
-        let (name, title) = file;
+        }
+        let (name, title) = (entry.file.clone(), entry.title.clone());
         match std::fs::rename(dir.join(&name), trash.join(&name)) {
             Ok(()) => {
                 if let Some(list) = self.notebooks.as_mut() {
-                    list.entries.remove(row - 2);
-                    list.sel = list.sel.min(list.entries.len() + 1);
+                    list.entries.remove(row - 1);
+                    list.sel = list.sel.min(list.entries.len());
                 }
                 self.toast(format!("Deleted “{title}”"));
             }
@@ -4143,16 +4137,15 @@ impl Pad {
 
     /// Open a row of the notebook list.
     fn open_row(&mut self, row: usize) {
-        let file = match row {
-            0 => None,
-            1 => {
+        let file = if row == 0 {
+            None
+        } else {
+            let Some(entry) = self.notebooks.as_ref().and_then(|l| l.entries.get(row - 1)) else { return };
+            if entry.open {
                 self.notebooks = None;
                 return;
             }
-            i => match self.notebooks.as_ref().and_then(|l| l.entries.get(i - 2)) {
-                Some(e) => Some(e.file.clone()),
-                None => return,
-            },
+            Some(entry.file.clone())
         };
         self.switch_notebook(file);
     }
@@ -4166,7 +4159,7 @@ impl Pad {
         self.flush_anims();
         self.save();
         let dir = notebook::data_dir();
-        let empty = self.nb.blocks.is_empty() && self.nb.ink.is_empty() && self.nb.notes.is_empty();
+        let empty = self.nb.blocks.is_empty() && self.nb.ink.is_empty() && self.nb.notes.is_empty() && self.nb.draft.is_empty();
         if !empty {
             let name = self.nb.file.clone().unwrap_or_else(notebook::new_file_name);
             self.nb.file = Some(name.clone());
@@ -4230,7 +4223,7 @@ impl Pad {
     /// Keys while the notebook list is open.
     fn notebooks_key(&mut self, key: &vim::Key) {
         let Some(list) = self.notebooks.as_mut() else { return };
-        let last = list.entries.len() + 1;
+        let last = list.entries.len();
         // Asking whether to delete: y deletes, anything else keeps it.
         if list.confirm.is_some() {
             return self.confirm_delete(key.key == "y" || key.key == "enter");
@@ -4788,6 +4781,7 @@ impl Pad {
             map.open = on_progress;
         }
         self.nb.code = self.code.as_ref().map(|d| d.saved(open));
+        self.nb.update_activity();
         if let Err(e) = self.nb.save(&notebook::path()) {
             self.toast(format!("Could not save: {e}"));
         }
@@ -6462,15 +6456,9 @@ impl Pad {
         let Some(list) = self.notebooks.as_ref() else { return div().into_any_element() };
         let mut rows: Vec<(usize, String, String, Option<&'static str>)> = vec![
             (0, "New notebook".into(), "start fresh, with a new conversation".into(), None),
-            (
-                1,
-                notebook::title_of(&self.nb.blocks),
-                format!("{} message(s)", notebook::messages_in(&self.nb.blocks)),
-                Some("open"),
-            ),
         ];
         for (i, e) in list.entries.iter().enumerate() {
-            rows.push((i + 2, e.title.clone(), format!("{} message(s) · {}", e.messages, ago(e.modified)), None));
+            rows.push((i + 1, e.title.clone(), format!("{} message(s) · {}", e.messages, ago(e.modified)), e.open.then_some("open")));
         }
         const ROW_H: f32 = 58.0;
         let fits = (((h - 120.0) / ROW_H).floor() as usize).max(3);
