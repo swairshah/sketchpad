@@ -1,0 +1,1314 @@
+//! The book in the side panel: a PDF read beside the notebook, so the agent can follow along.
+//!
+//! Pages come straight from the source PDF at exactly the size they are shown (poppler's
+//! `pdftoppm`, on a background thread, as papier's `pdf.rs` does), stacked in one column that
+//! scrolls. The text layer is poppler's `pdftotext -bbox-layout`: every word with its box, in
+//! reading order. The pen highlights: a stroke over printed text snaps to the words it crossed,
+//! so a highlight is a run of words, kept as text the agent can read, not just ink.
+//!
+//! The reader also keeps what the human did: which page they were on, for how long, and what they
+//! highlighted when. Each message tells the agent what changed since its last look, and its
+//! `book_*` tools ask the rest (status, highlights by page or since the last turn, a page's text
+//! or picture), turn pages, and mark a quote on the page for a while to point at it.
+//!
+//! Units: a page's own coordinates are PDF points from its top-left. The column is laid out in
+//! *units*: every page is UNIT_W wide (its height in proportion), pages GAP apart, so scrolling
+//! is kept in units and stays put however wide the panel is.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc, Condvar, Mutex,
+        mpsc::{Receiver, Sender, channel},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use base64::Engine;
+use gpui::{Bounds, PathBuilder, RenderImage, Window, fill, point, px, rgba, size};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::ui::Rect;
+
+/// Every page is this many units wide in the column.
+pub const UNIT_W: f32 = 600.0;
+/// Units between pages.
+const GAP: f32 = 18.0;
+/// Window px around the column inside the panel.
+pub const MARGIN: f32 = 14.0;
+/// How long a mark the agent makes stays when it gives no time, and the longest it may ask for.
+const MARK_SECS: f32 = 20.0;
+const MARK_MAX: f32 = 600.0;
+/// Pages kept rendered beyond the ones on screen, on each side.
+const AHEAD: usize = 2;
+/// A page counts as read after this long on it.
+const DWELL: f64 = 4.0;
+
+fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+// ----------------------------------------------------------------------------------- poppler
+
+/// Every page's size in points, from `pdfinfo` (from papier's pdf.rs).
+pub fn page_sizes(pdf: &Path) -> Option<Vec<(f32, f32)>> {
+    let out = Command::new("pdfinfo").args(["-f", "1", "-l", "100000"]).arg(pdf).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let sizes: Vec<(f32, f32)> = text
+        .lines()
+        .filter_map(|l| {
+            // "Page    3 size: 444.96 x 594.96 pts"
+            let rest = l.strip_prefix("Page")?.split_once("size:")?.1;
+            let mut it = rest.split_whitespace();
+            let w = it.next()?.parse().ok()?;
+            it.next()?;
+            let h = it.next()?.parse().ok()?;
+            Some((w, h))
+        })
+        .collect();
+    (!sizes.is_empty()).then_some(sizes)
+}
+
+/// The document's title, when it has one.
+fn pdf_title(pdf: &Path) -> Option<String> {
+    let out = Command::new("pdfinfo").arg(pdf).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let title = text.lines().find_map(|l| l.strip_prefix("Title:"))?.trim();
+    (!title.is_empty()).then(|| title.to_owned())
+}
+
+/// Render page `page0` (0-based) at `w`×`h` pixels, as RGB rows.
+fn render_rgb(pdf: &Path, page0: usize, w: u32, h: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let n = (page0 + 1).to_string();
+    // low priority: rendering ahead must never steal frames from the notebook
+    let out = Command::new("nice")
+        .args(["-n", "15", "pdftoppm"])
+        .args(["-f", &n, "-l", &n, "-aa", "yes", "-aaVector", "yes"])
+        .args(["-scale-to-x", &w.to_string(), "-scale-to-y", &h.to_string()])
+        .arg(pdf)
+        .output()
+        .ok()?;
+    parse_ppm(&out.stdout)
+}
+
+/// Binary PPM (P6, maxval 255) -> (width, height, RGB).
+fn parse_ppm(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut fields = Vec::new();
+    let mut i = 0;
+    while fields.len() < 4 && i < data.len() {
+        while i < data.len() && data[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if data.get(i) == Some(&b'#') {
+            while i < data.len() && data[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < data.len() && !data[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        fields.push(std::str::from_utf8(&data[start..i]).ok()?.to_owned());
+    }
+    if fields.first().map(String::as_str) != Some("P6") || fields.get(3).map(String::as_str) != Some("255") {
+        return None;
+    }
+    let (w, h): (u32, u32) = (fields[1].parse().ok()?, fields[2].parse().ok()?);
+    let pixels = data.get(i + 1..i + 1 + (w * h * 3) as usize)?;
+    Some((w, h, pixels.to_vec()))
+}
+
+/// A printed word on a page: its text and box (points from the page's top-left), and which line it is on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Word {
+    pub text: String,
+    pub r: [f32; 4],
+    pub line: u32,
+}
+
+/// The words of page `page0`, in reading order.
+fn extract_words(pdf: &Path, page0: usize) -> Vec<Word> {
+    let n = (page0 + 1).to_string();
+    let out = Command::new("pdftotext").args(["-bbox-layout", "-f", &n, "-l", &n]).arg(pdf).arg("-").output();
+    out.map(|o| parse_bbox(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
+}
+
+fn attr(tag: &str, name: &str) -> Option<f32> {
+    let key = format!("{name}=\"");
+    let at = tag.find(&key)? + key.len();
+    tag[at..].split('"').next()?.parse().ok()
+}
+
+fn unescape(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let Some(end) = rest.find(';').filter(|&e| e <= 10) else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let ent = &rest[1..end];
+        let ch = match ent {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            e if e.starts_with("#x") => u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32),
+            e if e.starts_with('#') => e[1..].parse().ok().and_then(char::from_u32),
+            _ => None,
+        };
+        match ch {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `pdftotext -bbox-layout` XHTML -> words with their boxes and line numbers.
+fn parse_bbox(xml: &str) -> Vec<Word> {
+    let mut words = Vec::new();
+    let mut line = 0u32;
+    let mut rest = xml;
+    while let Some(i) = rest.find('<') {
+        rest = &rest[i..];
+        if rest.starts_with("<line ") {
+            line += 1;
+        } else if rest.starts_with("<word ") {
+            let Some(close) = rest.find('>') else { break };
+            let tag = &rest[..close];
+            let body = &rest[close + 1..];
+            let Some(end) = body.find("</word>") else { break };
+            let text = unescape(body[..end].trim());
+            if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (attr(tag, "xMin"), attr(tag, "yMin"), attr(tag, "xMax"), attr(tag, "yMax")) {
+                if !text.is_empty() {
+                    words.push(Word { text, r: [x0, y0, x1, y1], line });
+                }
+            }
+            rest = &body[end..];
+        }
+        rest = &rest[1..];
+    }
+    words
+}
+
+// ----------------------------------------------------------------------------------- text matching
+
+/// Letters and digits only, lowercased, ligatures opened: a form in which a quote matches the page
+/// whatever the spacing, punctuation, quote marks or hyphenation at line ends.
+fn fold(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            'ﬀ' => out.push_str("ff"),
+            'ﬁ' => out.push_str("fi"),
+            'ﬂ' => out.push_str("fl"),
+            'ﬃ' => out.push_str("ffi"),
+            'ﬄ' => out.push_str("ffl"),
+            c if c.is_alphanumeric() => out.extend(c.to_lowercase()),
+            _ => {}
+        }
+    }
+}
+
+/// The run of words (first, last) where `quote` occurs (its `nth` occurrence, from 0).
+fn find_quote(words: &[Word], quote: &str, nth: usize) -> Option<(usize, usize)> {
+    let mut needle = String::new();
+    fold(quote, &mut needle);
+    if needle.is_empty() {
+        return None;
+    }
+    let mut hay = String::new();
+    // byte offset in `hay` where each word starts
+    let mut starts = Vec::with_capacity(words.len());
+    for w in words {
+        starts.push(hay.len());
+        fold(&w.text, &mut hay);
+    }
+    let word_at = |b: usize| starts.partition_point(|&s| s <= b).saturating_sub(1);
+    let mut from = 0;
+    let mut seen = 0;
+    while let Some(i) = hay[from..].find(&needle) {
+        let at = from + i;
+        if seen == nth {
+            return Some((word_at(at), word_at(at + needle.len() - 1)));
+        }
+        seen += 1;
+        from = at + hay[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+/// The text of a run of words: spaced, with a word hyphenated across a line end put back together.
+fn words_text(words: &[Word]) -> String {
+    let mut out = String::new();
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 {
+            let prev = &words[i - 1];
+            let joined = prev.line != w.line && prev.text.ends_with('-') && prev.text.len() > 1;
+            if joined {
+                out.pop();
+            } else {
+                out.push(' ');
+            }
+        }
+        out.push_str(&w.text);
+    }
+    out
+}
+
+/// One band per line over a run of words (points).
+fn line_rects(words: &[Word]) -> Vec<[f32; 4]> {
+    let mut rects: Vec<(u32, [f32; 4])> = Vec::new();
+    for w in words {
+        match rects.last_mut() {
+            Some((line, r)) if *line == w.line && (w.r[0] - r[2]).abs() < 40.0 => {
+                r[0] = r[0].min(w.r[0]);
+                r[1] = r[1].min(w.r[1]);
+                r[2] = r[2].max(w.r[2]);
+                r[3] = r[3].max(w.r[3]);
+            }
+            _ => rects.push((w.line, w.r)),
+        }
+    }
+    rects.into_iter().map(|(_, r)| [r[0] - 0.8, r[1] - 0.6, r[2] + 0.8, r[3] + 0.6]).collect()
+}
+
+/// The words a highlighter stroke went over (points on the page): the run from the first to the
+/// last word it touched, as selecting text would.
+fn snap(words: &[Word], pts: &[(f32, f32)]) -> Option<(usize, usize)> {
+    let mut hit: Option<(usize, usize)> = None;
+    for (i, w) in words.iter().enumerate() {
+        let h = w.r[3] - w.r[1];
+        let (y0, y1) = (w.r[1] + h * 0.1, w.r[3] - h * 0.1);
+        let touched = pts.iter().any(|&(x, y)| x >= w.r[0] - 1.0 && x <= w.r[2] + 1.0 && y >= y0 && y <= y1);
+        // a quick flick can skip over a short word between samples
+        let crossed = pts.windows(2).any(|p| {
+            let ((ax, ay), (bx, by)) = (p[0], p[1]);
+            let my = (ay + by) / 2.0;
+            my >= y0 && my <= y1 && ax.min(bx) <= w.r[2] && ax.max(bx) >= w.r[0]
+        });
+        if touched || crossed {
+            hit = Some(hit.map_or((i, i), |(a, b)| (a.min(i), b.max(i))));
+        }
+    }
+    hit
+}
+
+/// A printed page number on a page: a number alone in its top or bottom margin.
+fn printed_label(words: &[Word], page_h: f32) -> Option<String> {
+    let roman = |s: &str| !s.is_empty() && s.chars().all(|c| "ivxlc".contains(c));
+    words
+        .iter()
+        .filter(|w| w.r[3] < page_h * 0.09 || w.r[1] > page_h * 0.91)
+        .find(|w| w.text.chars().all(|c| c.is_ascii_digit()) && w.text.len() <= 4 || roman(&w.text))
+        .map(|w| w.text.clone())
+}
+
+// ----------------------------------------------------------------------------------- saved state
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Highlight {
+    pub id: u64,
+    /// 0-based.
+    pub page: usize,
+    /// The words highlighted (empty where the page has no text under it, as on a figure).
+    pub text: String,
+    /// Bands over it, in points.
+    pub rects: Vec<[f32; 4]>,
+    /// When (unix seconds).
+    pub at: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Visit {
+    page: usize,
+    from: f64,
+    to: f64,
+}
+
+/// What a book keeps between runs, beside the PDF's path (one file per book, whichever notebook is open).
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    #[serde(default)]
+    scroll: f32,
+    #[serde(default)]
+    highlights: Vec<Highlight>,
+    #[serde(default)]
+    visits: Vec<Visit>,
+    #[serde(default)]
+    next_id: u64,
+    /// When the agent last heard about the book with a message, and the time before that.
+    #[serde(default)]
+    told_at: f64,
+    #[serde(default)]
+    prev_told_at: f64,
+}
+
+fn state_path(pdf: &Path) -> PathBuf {
+    // FNV-1a: stable from run to run.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in pdf.to_string_lossy().bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    crate::notebook::data_dir().join("books").join(format!("{h:016x}.json"))
+}
+
+// ----------------------------------------------------------------------------------- background work
+
+enum Job {
+    Render { page: usize, w: u32, h: u32 },
+    Text { page: usize },
+}
+
+enum Done {
+    Image { page: usize, w: u32, h: u32, bgra: Vec<u8> },
+    Text { page: usize, words: Vec<Word> },
+    Failed { page: usize },
+}
+
+/// Jobs waiting (the newest is done first: it is what the human is looking at now) and whether the reader is gone.
+type Queue = Arc<(Mutex<(VecDeque<Job>, bool)>, Condvar)>;
+
+fn spawn_worker(pdf: PathBuf, queue: Queue, done: Sender<Done>) {
+    std::thread::spawn(move || {
+        loop {
+            let job = {
+                let (lock, cv) = &*queue;
+                let mut q = lock.lock().unwrap();
+                loop {
+                    if q.1 {
+                        return;
+                    }
+                    if let Some(j) = q.0.pop_back() {
+                        break j;
+                    }
+                    q = cv.wait(q).unwrap();
+                }
+            };
+            let out = match job {
+                Job::Render { page, w, h } => match render_rgb(&pdf, page, w, h) {
+                    Some((w, h, rgb)) => {
+                        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+                        for p in rgb.chunks_exact(3) {
+                            bgra.extend_from_slice(&[p[2], p[1], p[0], 255]);
+                        }
+                        Done::Image { page, w, h, bgra }
+                    }
+                    None => Done::Failed { page },
+                },
+                Job::Text { page } => Done::Text { page, words: extract_words(&pdf, page) },
+            };
+            if done.send(out).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+// ----------------------------------------------------------------------------------- the reader
+
+/// Where the book's body is in the window, and the screen's pixel density.
+#[derive(Clone, Copy)]
+pub struct View {
+    pub body: Rect,
+    pub sf: f32,
+}
+
+impl View {
+    /// Window px per unit.
+    pub fn s(&self) -> f32 {
+        (self.body.w - 2.0 * MARGIN).max(40.0) / UNIT_W
+    }
+
+    /// The body's height in units.
+    fn h_units(&self) -> f32 {
+        (self.body.h - MARGIN) / self.s()
+    }
+}
+
+/// A run of words the agent is pointing at, for a while.
+pub struct Mark {
+    page: usize,
+    rects: Vec<[f32; 4]>,
+    pub note: Option<String>,
+    born: Instant,
+    until: Instant,
+}
+
+/// The highlighter stroke being drawn (points on its page), or the eraser going over highlights.
+struct Live {
+    page: usize,
+    pts: Vec<(f32, f32)>,
+    erase: bool,
+    erased: usize,
+}
+
+/// What the pen did on the book.
+pub enum PenUp {
+    Nothing,
+    Tap,
+    Highlighted(String),
+    Erased(usize),
+}
+
+/// What to paint for the book, owned (it goes into a canvas).
+pub struct Scene {
+    pages: Vec<(Rect, Option<Arc<RenderImage>>)>,
+    highlights: Vec<Rect>,
+    marks: Vec<(Rect, f32)>,
+    live: Option<(Vec<(f32, f32)>, f32, bool)>,
+    sf: f32,
+}
+
+/// A note beside a mark: where (window px) and what.
+pub struct NoteAt {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub text: String,
+    pub alpha: f32,
+}
+
+pub struct Reader {
+    pub path: PathBuf,
+    pub title: String,
+    sizes: Vec<(f32, f32)>,
+    /// Top of each page in units.
+    tops: Vec<f32>,
+    total: f32,
+    state: State,
+    pub scroll: f32,
+    target: Option<f32>,
+    momentum: f32,
+    images: HashMap<usize, (u32, Arc<RenderImage>)>,
+    /// GPU images no longer needed: the window lets go of them on its next frame.
+    pub retired: Vec<Arc<RenderImage>>,
+    asked: HashSet<usize>,
+    text: HashMap<usize, Arc<Vec<Word>>>,
+    asked_text: HashSet<usize>,
+    queue: Queue,
+    done: Receiver<Done>,
+    live: Option<Live>,
+    pub marks: Vec<Mark>,
+    /// The page being read, and since when (it becomes a visit after DWELL).
+    current: usize,
+    current_since: f64,
+    changed: Option<Instant>,
+    last_tick: Instant,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.save();
+        let (lock, cv) = &*self.queue;
+        lock.lock().unwrap().1 = true;
+        cv.notify_all();
+    }
+}
+
+impl Reader {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let path = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+            return Err(format!("{} is not a PDF", path.display()));
+        }
+        let sizes = page_sizes(&path).ok_or_else(|| format!("cannot read {} (is poppler installed?)", path.display()))?;
+        let title = pdf_title(&path).unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+        let mut tops = Vec::with_capacity(sizes.len());
+        let mut y = 0.0;
+        for &(w, h) in &sizes {
+            tops.push(y);
+            y += UNIT_W * h / w.max(1.0) + GAP;
+        }
+        let state: State = std::fs::read_to_string(state_path(&path)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let queue: Queue = Arc::new((Mutex::new((VecDeque::new(), false)), Condvar::new()));
+        let (tx, done) = channel();
+        spawn_worker(path.clone(), queue.clone(), tx);
+        let scroll = state.scroll;
+        Ok(Self {
+            path,
+            title,
+            sizes,
+            tops,
+            total: y,
+            state,
+            scroll,
+            target: None,
+            momentum: 0.0,
+            images: HashMap::new(),
+            retired: Vec::new(),
+            asked: HashSet::new(),
+            text: HashMap::new(),
+            asked_text: HashSet::new(),
+            queue,
+            done,
+            live: None,
+            marks: Vec::new(),
+            current: usize::MAX,
+            current_since: now(),
+            changed: None,
+            last_tick: Instant::now(),
+        })
+    }
+
+    pub fn pages(&self) -> usize {
+        self.sizes.len()
+    }
+
+    fn page_h(&self, page: usize) -> f32 {
+        let (w, h) = self.sizes[page];
+        UNIT_W * h / w.max(1.0)
+    }
+
+    /// The page at a height in the column (units).
+    fn page_at(&self, y: f32) -> usize {
+        self.tops.partition_point(|&t| t <= y).saturating_sub(1).min(self.pages() - 1)
+    }
+
+    /// The pages on screen, first to last.
+    fn visible(&self, view: View) -> (usize, usize) {
+        let a = self.page_at(self.scroll);
+        let b = self.page_at(self.scroll + view.h_units());
+        (a, b)
+    }
+
+    /// The page being read: the one under a line a third of the way down.
+    pub fn page(&self, view: View) -> usize {
+        self.page_at(self.scroll + view.h_units() * 0.33)
+    }
+
+    /// A page's rect in the window.
+    fn page_rect(&self, view: View, page: usize) -> Rect {
+        let s = view.s();
+        Rect::new(view.body.x + MARGIN, view.body.y + MARGIN + (self.tops[page] - self.scroll) * s, UNIT_W * s, self.page_h(page) * s)
+    }
+
+    /// A rect in points on a page, in the window.
+    fn to_window(&self, view: View, page: usize, r: [f32; 4]) -> Rect {
+        let p = self.page_rect(view, page);
+        let k = p.w / self.sizes[page].0;
+        Rect::new(p.x + r[0] * k, p.y + r[1] * k, (r[2] - r[0]) * k, (r[3] - r[1]) * k)
+    }
+
+    /// A window point on a page: which page, and where on it in points.
+    fn to_page(&self, view: View, x: f32, y: f32, page: Option<usize>) -> Option<(usize, f32, f32)> {
+        let s = view.s();
+        let uy = (y - view.body.y - MARGIN) / s + self.scroll;
+        let page = page.unwrap_or_else(|| self.page_at(uy));
+        let p = self.page_rect(view, page);
+        let k = self.sizes[page].0 / p.w;
+        let (px_, py) = ((x - p.x) * k, (y - p.y) * k);
+        let (w, h) = self.sizes[page];
+        let inside = px_ >= 0.0 && py >= 0.0 && px_ <= w && py <= h;
+        (inside || self.live.is_some()).then_some((page, px_.clamp(0.0, w), py.clamp(0.0, h)))
+    }
+
+    fn max_scroll(&self, view: View) -> f32 {
+        (self.total - view.h_units() * 0.5).max(0.0)
+    }
+
+    pub fn scroll_by(&mut self, view: View, dy_px: f32) {
+        self.target = None;
+        self.scroll = (self.scroll + dy_px / view.s()).clamp(0.0, self.max_scroll(view));
+        self.changed.get_or_insert_with(Instant::now);
+    }
+
+    /// Let go of a finger drag at this speed (window px/s, down the column).
+    pub fn fling(&mut self, view: View, speed: f32) {
+        self.momentum = speed / view.s();
+    }
+
+    pub fn stop(&mut self) {
+        self.momentum = 0.0;
+    }
+
+    /// Turn to a page (0-based): its top a little below the top of the panel.
+    pub fn goto(&mut self, page: usize) {
+        let page = page.min(self.pages() - 1);
+        self.momentum = 0.0;
+        self.target = Some((self.tops[page] - 6.0).max(0.0));
+    }
+
+    /// Bring a band on a page into view (about a third of the way down) if it is not.
+    fn reveal(&mut self, view: View, page: usize, r: [f32; 4]) {
+        let k = UNIT_W / self.sizes[page].0;
+        let (top, bottom) = (self.tops[page] + r[1] * k, self.tops[page] + r[3] * k);
+        let h = view.h_units();
+        if top < self.scroll + 10.0 || bottom > self.scroll + h - 20.0 {
+            self.momentum = 0.0;
+            self.target = Some((top - h * 0.3).clamp(0.0, self.max_scroll(view)));
+        }
+    }
+
+    /// The words of a page, from the cache or read now.
+    fn words(&mut self, page: usize) -> Arc<Vec<Word>> {
+        if let Some(w) = self.text.get(&page) {
+            return w.clone();
+        }
+        let w = Arc::new(extract_words(&self.path, page));
+        self.text.insert(page, w.clone());
+        w
+    }
+
+    fn label(&mut self, page: usize) -> Option<String> {
+        let h = self.sizes[page].1;
+        printed_label(&self.words(page), h)
+    }
+
+    /// "page 30 (printed 5)".
+    fn page_name(&mut self, page: usize) -> String {
+        match self.label(page).filter(|l| *l != (page + 1).to_string()) {
+            Some(l) => format!("page {} (printed {l})", page + 1),
+            None => format!("page {}", page + 1),
+        }
+    }
+
+    fn ask(&self, job: Job) {
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().unwrap();
+        if let Job::Render { page, .. } = job {
+            q.0.retain(|j| !matches!(j, Job::Render { page: p, .. } if *p == page));
+        }
+        q.0.push_back(job);
+        cv.notify_one();
+    }
+
+    /// Once a frame: take finished renders, ask for the pages coming into view, glide, keep the
+    /// reading log, let marks fade, and save after a pause. `view`: where the book is on screen, if it is;
+    /// `reading`: the human can see it (the window is in front).
+    pub fn tick(&mut self, view: Option<View>, reading: bool) -> bool {
+        let dt = self.last_tick.elapsed().as_secs_f32().min(0.05);
+        self.last_tick = Instant::now();
+        let mut dirty = false;
+        for d in self.done.try_iter().collect::<Vec<_>>() {
+            match d {
+                Done::Image { page, w, h, bgra } => {
+                    self.asked.remove(&page);
+                    if let Some(buf) = image::RgbaImage::from_raw(w, h, bgra) {
+                        let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+                        if let Some((_, old)) = self.images.insert(page, (w, img)) {
+                            self.retired.push(old);
+                        }
+                        dirty = true;
+                    }
+                }
+                Done::Text { page, words } => {
+                    self.text.entry(page).or_insert_with(|| Arc::new(words));
+                }
+                Done::Failed { page } => {
+                    self.asked.remove(&page);
+                }
+            }
+        }
+        if let Some(t) = self.target {
+            let k = (dt * 12.0).min(1.0);
+            self.scroll += (t - self.scroll) * k;
+            if (t - self.scroll).abs() < 0.5 {
+                self.scroll = t;
+                self.target = None;
+            }
+            self.changed.get_or_insert_with(Instant::now);
+            dirty = true;
+        } else if let Some(view) = view.filter(|_| self.momentum.abs() > 1.0) {
+            self.scroll = (self.scroll + self.momentum * dt).clamp(0.0, self.max_scroll(view));
+            self.momentum *= (-3.2 * dt).exp();
+            self.changed.get_or_insert_with(Instant::now);
+            dirty = true;
+        }
+        let n = self.marks.len();
+        self.marks.retain(|m| Instant::now() < m.until);
+        dirty |= !self.marks.is_empty() || n != self.marks.len();
+        if self.changed.is_some_and(|c| c.elapsed() > Duration::from_secs(2)) {
+            self.save();
+        }
+        let Some(view) = view else {
+            self.current = usize::MAX;
+            return dirty;
+        };
+        // Pages on screen, sharp at the panel's width; a couple either side ready to scroll to.
+        let (a, b) = self.visible(view);
+        let keep = (a.saturating_sub(AHEAD), (b + AHEAD).min(self.pages() - 1));
+        for page in (keep.0..=keep.1).rev().chain(a..=b) {
+            let p = self.page_rect(view, page);
+            let (w, h) = ((p.w * view.sf).round().max(1.0) as u32, (p.h * view.sf).round().max(1.0) as u32);
+            let have = self.images.get(&page).map(|(iw, _)| *iw);
+            let stale = have.is_none_or(|iw| (iw as f32 - w as f32).abs() > w as f32 * 0.08);
+            if stale && !self.asked.contains(&page) && w < 8192 {
+                self.asked.insert(page);
+                self.ask(Job::Render { page, w, h });
+            }
+            if !self.text.contains_key(&page) && self.asked_text.insert(page) {
+                self.ask(Job::Text { page });
+            }
+        }
+        let far: Vec<usize> = self.images.keys().copied().filter(|&p| p + AHEAD + 2 < keep.0 || p > keep.1 + AHEAD + 2).collect();
+        for p in far {
+            if let Some((_, img)) = self.images.remove(&p) {
+                self.retired.push(img);
+            }
+        }
+        if self.text.len() > 64 {
+            let (lo, hi) = (keep.0.saturating_sub(8), keep.1 + 8);
+            self.text.retain(|&p, _| p >= lo && p <= hi);
+            self.asked_text.retain(|&p| p >= lo && p <= hi);
+        }
+        // The reading log: a page becomes a visit once read for a while; it grows while they stay.
+        let t = now();
+        let page = self.page(view);
+        if !reading || page != self.current {
+            self.current = if reading { page } else { usize::MAX };
+            self.current_since = t;
+        } else if t - self.current_since >= DWELL {
+            match self.state.visits.last_mut() {
+                Some(v) if v.page == page && t - v.to < 30.0 => v.to = t,
+                _ => self.state.visits.push(Visit { page, from: self.current_since, to: t }),
+            }
+            if self.state.visits.len() > 4000 {
+                self.state.visits.drain(..1000);
+            }
+        }
+        dirty
+    }
+
+    pub fn save(&mut self) {
+        self.changed = None;
+        self.state.scroll = self.scroll;
+        let path = state_path(&self.path);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut v = serde_json::to_value(&self.state).unwrap_or(Value::Null);
+        v["path"] = json!(self.path);
+        let _ = std::fs::write(path, v.to_string());
+    }
+
+    // ------------------------------------------------------------------------------- the pen
+
+    pub fn inking(&self) -> bool {
+        self.live.is_some()
+    }
+
+    /// Drop the stroke being drawn (the book went off screen under it).
+    pub fn cancel(&mut self) {
+        self.live = None;
+    }
+
+    /// The pen (or a mouse drag) on the book: down/move with `touching`, then up. Highlights, or with
+    /// `erase` rubs out the highlights it goes over.
+    pub fn pen(&mut self, view: View, x: f32, y: f32, touching: bool, erase: bool) -> Option<PenUp> {
+        if touching {
+            let page = self.live.as_ref().map(|l| l.page);
+            let Some((page, px_, py)) = self.to_page(view, x, y, page) else { return None };
+            let live = self.live.get_or_insert(Live { page, pts: Vec::new(), erase, erased: 0 });
+            live.pts.push((px_, py));
+            if live.erase {
+                let n = self.state.highlights.len();
+                self.state.highlights.retain(|h| {
+                    h.page != page || !h.rects.iter().any(|r| px_ >= r[0] - 3.0 && px_ <= r[2] + 3.0 && py >= r[1] - 3.0 && py <= r[3] + 3.0)
+                });
+                let gone = n - self.state.highlights.len();
+                if let Some(l) = self.live.as_mut() {
+                    l.erased += gone;
+                }
+                if gone > 0 {
+                    self.changed.get_or_insert_with(Instant::now);
+                }
+            }
+            return None;
+        }
+        let live = self.live.take()?;
+        if live.erase {
+            return Some(if live.erased > 0 { PenUp::Erased(live.erased) } else { PenUp::Nothing });
+        }
+        let (x0, x1) = live.pts.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
+        let (y0, y1) = live.pts.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
+        if x1 - x0 < 4.0 && y1 - y0 < 4.0 {
+            return Some(PenUp::Tap);
+        }
+        let words = self.words(live.page);
+        let (text, rects) = match snap(&words, &live.pts) {
+            Some((a, b)) => (words_text(&words[a..=b]), line_rects(&words[a..=b])),
+            // Nothing printed under it (a figure, a scanned page): keep the area it covered.
+            None => (String::new(), vec![[x0 - 2.0, y0 - 5.0, x1 + 2.0, y1 + 5.0]]),
+        };
+        self.state.next_id += 1;
+        self.state.highlights.push(Highlight { id: self.state.next_id, page: live.page, text: text.clone(), rects, at: now() });
+        self.changed.get_or_insert_with(Instant::now);
+        Some(PenUp::Highlighted(text))
+    }
+
+    // ------------------------------------------------------------------------------- painting
+
+    pub fn scene(&self, view: View) -> Scene {
+        let (a, b) = self.visible(view);
+        let pages = (a..=b).map(|p| (self.page_rect(view, p), self.images.get(&p).map(|(_, i)| i.clone()))).collect();
+        let highlights = self
+            .state
+            .highlights
+            .iter()
+            .filter(|h| h.page >= a && h.page <= b)
+            .flat_map(|h| h.rects.iter().map(move |&r| self.to_window(view, h.page, r)))
+            .collect();
+        let marks = self
+            .marks
+            .iter()
+            .filter(|m| m.page >= a && m.page <= b)
+            .flat_map(|m| {
+                let a = mark_alpha(m);
+                m.rects.iter().map(move |&r| (self.to_window(view, m.page, r), a))
+            })
+            .collect();
+        let live = self.live.as_ref().filter(|l| l.pts.len() > 1).map(|l| {
+            let k = self.page_rect(view, l.page).w / self.sizes[l.page].0;
+            let pts = l.pts.iter().map(|&(x, y)| {
+                let r = self.to_window(view, l.page, [x, y, x, y]);
+                (r.x, r.y)
+            });
+            (pts.collect(), 11.0 * k, l.erase)
+        });
+        Scene { pages, highlights, marks, live, sf: view.sf }
+    }
+
+    /// The agent's notes beside its marks, in the window.
+    pub fn notes(&self, view: View) -> Vec<NoteAt> {
+        let (a, b) = self.visible(view);
+        self.marks
+            .iter()
+            .filter(|m| m.page >= a && m.page <= b)
+            .filter_map(|m| {
+                let text = m.note.clone()?;
+                let last = self.to_window(view, m.page, *m.rects.last()?);
+                let page = self.page_rect(view, m.page);
+                Some(NoteAt { x: page.x + 12.0, y: last.y + last.h + 4.0, w: page.w - 24.0, text, alpha: mark_alpha(m) })
+            })
+            .collect()
+    }
+
+    // ------------------------------------------------------------------------------- the agent
+
+    /// The reading since a time: pages read for a while, in runs, with how long.
+    fn reading_since(&self, since: f64) -> String {
+        let mut per: Vec<(usize, f64)> = Vec::new();
+        for v in self.state.visits.iter().filter(|v| v.to > since) {
+            let d = v.to - v.from.max(since);
+            match per.iter_mut().find(|p| p.0 == v.page) {
+                Some(p) => p.1 += d,
+                None => per.push((v.page, d)),
+            }
+        }
+        per.retain(|p| p.1 >= DWELL - 0.5);
+        per.sort_by_key(|p| p.0);
+        let mut runs: Vec<(usize, usize, f64)> = Vec::new();
+        for (p, d) in per {
+            match runs.last_mut() {
+                Some(r) if r.1 + 1 == p => {
+                    r.1 = p;
+                    r.2 += d;
+                }
+                _ => runs.push((p, p, d)),
+            }
+        }
+        let dur = |s: f64| if s < 90.0 { format!("{s:.0}s") } else { format!("{:.0} min", s / 60.0) };
+        runs.iter()
+            .map(|&(a, b, d)| if a == b { format!("p.{} ({})", a + 1, dur(d)) } else { format!("pp.{}-{} ({})", a + 1, b + 1, dur(d)) })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn highlight_lines<'a>(&self, hs: impl Iterator<Item = &'a Highlight>) -> Vec<String> {
+        let t = now();
+        hs.map(|h| {
+            let ago = t - h.at;
+            let ago = if ago < 90.0 { format!("{ago:.0}s ago") } else if ago < 5400.0 { format!("{:.0} min ago", ago / 60.0) } else { format!("{:.0} h ago", ago / 3600.0) };
+            let text = if h.text.is_empty() { "(a figure or area with no text layer: book_look shows it)".to_owned() } else { format!("\"{}\"", h.text) };
+            format!("- p.{} [{ago}, id {}]: {text}", h.page + 1, h.id)
+        })
+        .collect()
+    }
+
+    /// What has happened in the book since the agent's last look: (new highlights, any reading).
+    pub fn news(&self) -> (usize, bool) {
+        let since = self.state.told_at;
+        let n = self.state.highlights.iter().filter(|h| h.at > since).count();
+        (n, self.state.visits.iter().any(|v| v.to > since && v.to - v.from >= DWELL))
+    }
+
+    /// What the agent hears about the book with a message. `where_` says where the book is for the
+    /// human (showing, behind another face of the panel, closed). Marks the agent as told.
+    pub fn context(&mut self, view: Option<View>, where_: &str) -> String {
+        let since = self.state.told_at;
+        let mut out = format!("\n\n<book>\nThe human has a book open in the side panel ({where_}): \"{}\" ({}, {} pages).", self.title, self.path.display(), self.pages());
+        if let Some(v) = view {
+            let page = self.page(v);
+            let (a, b) = self.visible(v);
+            out.push_str(&format!(" They are on {}; pages {}-{} are on screen.", self.page_name(page), a + 1, b + 1));
+        } else {
+            let page = self.page_at(self.scroll);
+            out.push_str(&format!(" It is open at {}.", self.page_name(page)));
+        }
+        let reading = self.reading_since(if since > 0.0 { since } else { now() - 3600.0 });
+        if !reading.is_empty() {
+            out.push_str(&format!("\nSince your last look they read {reading}."));
+        }
+        let fresh: Vec<&Highlight> = self.state.highlights.iter().filter(|h| h.at > since).collect();
+        if fresh.is_empty() {
+            out.push_str("\nNo new highlights.");
+        } else {
+            out.push_str(&format!("\nThey highlighted ({}):\n{}", fresh.len(), self.highlight_lines(fresh.into_iter()).join("\n")));
+        }
+        out.push_str("\nPages are numbered from 1 as in the PDF (printed page numbers can differ). Use book_highlights, book_read and book_look to see more; book_mark to point at a passage; book_goto to turn there.\n</book>");
+        self.state.prev_told_at = self.state.told_at;
+        self.state.told_at = now();
+        self.changed.get_or_insert_with(Instant::now);
+        out
+    }
+
+    /// A page number from the agent (1-based) as an index, checked.
+    fn page_arg(&self, payload: &Value, key: &str) -> Result<Option<usize>, String> {
+        match payload.get(key).and_then(Value::as_f64) {
+            None => Ok(None),
+            Some(p) if p >= 1.0 && (p as usize) <= self.pages() => Ok(Some(p as usize - 1)),
+            Some(p) => Err(format!("there is no page {p}: the book has pages 1-{}", self.pages())),
+        }
+    }
+
+    /// The agent's `book_*` tools (all but book_open, which the panel does).
+    pub fn op(&mut self, op: &str, payload: &Value, view: Option<View>) -> Value {
+        match self.op_inner(op, payload, view) {
+            Ok(v) => v,
+            Err(e) => json!({"ok": false, "error": e}),
+        }
+    }
+
+    fn op_inner(&mut self, op: &str, payload: &Value, view: Option<View>) -> Result<Value, String> {
+        let summary = |s: String| Ok(json!({"ok": true, "summary": s}));
+        match op {
+            "book_status" => {
+                let mut s = format!("\"{}\" ({}), {} pages.", self.title, self.path.display(), self.pages());
+                match view {
+                    Some(v) => {
+                        let page = self.page(v);
+                        let (a, b) = self.visible(v);
+                        s.push_str(&format!(" The human is on {} and can see pages {}-{}.", self.page_name(page), a + 1, b + 1));
+                    }
+                    None => {
+                        let page = self.page_at(self.scroll);
+                        s.push_str(&format!(" The book is not on screen right now; it is open at {}.", self.page_name(page)));
+                    }
+                }
+                let hour = self.reading_since(now() - 3600.0);
+                s.push_str(&format!("\nRead in the last hour: {}.", if hour.is_empty() { "nothing" } else { &hour }));
+                let recent = self.reading_since(self.state.prev_told_at.max(now() - 86400.0));
+                if !recent.is_empty() && recent != hour {
+                    s.push_str(&format!("\nRead since your previous turn: {recent}."));
+                }
+                let new = self.state.highlights.iter().filter(|h| h.at > self.state.prev_told_at).count();
+                s.push_str(&format!("\n{} highlight(s) in all, {new} since your previous turn.", self.state.highlights.len()));
+                summary(s)
+            }
+            "book_highlights" => {
+                let page = self.page_arg(payload, "page")?;
+                let since = match payload.get("since").and_then(Value::as_str).unwrap_or("all") {
+                    "last_turn" | "turn" => self.state.prev_told_at,
+                    "hour" => now() - 3600.0,
+                    "today" => now() - 86400.0,
+                    _ => 0.0,
+                };
+                let mut hs: Vec<&Highlight> = self.state.highlights.iter().filter(|h| h.at > since && page.is_none_or(|p| h.page == p)).collect();
+                hs.sort_by(|a, b| a.page.cmp(&b.page).then(a.at.total_cmp(&b.at)));
+                let lim = payload.get("limit").and_then(Value::as_u64).unwrap_or(80) as usize;
+                let n = hs.len();
+                let lines = self.highlight_lines(hs.into_iter().take(lim));
+                let what = match page {
+                    Some(p) => format!(" on page {}", p + 1),
+                    None => String::new(),
+                };
+                if n == 0 {
+                    return summary(format!("No highlights{what}{}.", if since > 0.0 { " in that time" } else { "" }));
+                }
+                let more = if n > lim { format!("\n({} more; pass a page or a larger limit)", n - lim) } else { String::new() };
+                summary(format!("{n} highlight(s){what}:\n{}{more}", lines.join("\n")))
+            }
+            "book_read" => {
+                let start = self.page_arg(payload, "start")?.or_else(|| view.map(|v| self.page(v))).unwrap_or(0);
+                let end = self.page_arg(payload, "end")?.unwrap_or(start).max(start).min(start + 19);
+                let out = Command::new("pdftotext")
+                    .args(["-layout", "-f", &(start + 1).to_string(), "-l", &(end + 1).to_string()])
+                    .arg(&self.path)
+                    .arg("-")
+                    .output()
+                    .map_err(|e| format!("pdftotext: {e}"))?;
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut s = String::new();
+                for (i, page) in text.split('\u{c}').enumerate().take(end - start + 1) {
+                    let name = self.page_name(start + i);
+                    s.push_str(&format!("\n--- {name} ---\n{}\n", page.trim_end()));
+                }
+                if s.trim().is_empty() || text.trim().is_empty() {
+                    return summary(format!("Pages {}-{} have no text layer (scanned?); use book_look to see them.", start + 1, end + 1));
+                }
+                summary(s)
+            }
+            "book_look" => {
+                let page = self.page_arg(payload, "page")?.or_else(|| view.map(|v| self.page(v))).unwrap_or(0);
+                let png = self.page_png(page, 1100).ok_or("could not render the page")?;
+                let name = self.page_name(page);
+                Ok(json!({
+                    "ok": true,
+                    "summary": format!("The human's {name} as an image, their highlights in yellow."),
+                    "image": base64::engine::general_purpose::STANDARD.encode(png),
+                }))
+            }
+            "book_goto" => {
+                let page = self.page_arg(payload, "page")?.ok_or("which page?")?;
+                self.goto(page);
+                summary(format!("Turned to {}.", self.page_name(page)))
+            }
+            "book_mark" => {
+                if payload.get("clear").and_then(Value::as_bool).unwrap_or(false) {
+                    self.marks.clear();
+                }
+                let quote = payload.get("quote").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+                if quote.is_empty() {
+                    return summary("Cleared your marks.".to_owned());
+                }
+                let near = self.page_arg(payload, "page")?.or_else(|| view.map(|v| self.page(v))).unwrap_or(0);
+                let nth = payload.get("occurrence").and_then(Value::as_u64).map_or(0, |n| n.saturating_sub(1) as usize);
+                // The page named first, then its neighbours (page numbers are easy to get off by one).
+                let order = [0i64, 1, -1, 2, -2];
+                let found = order.iter().find_map(|d| {
+                    let p = near as i64 + d;
+                    if p < 0 || p as usize >= self.pages() {
+                        return None;
+                    }
+                    let words = self.words(p as usize);
+                    find_quote(&words, &quote, nth).map(|(a, b)| (p as usize, words[a..=b].to_vec()))
+                });
+                let Some((page, words)) = found else {
+                    return Err(format!(
+                        "\"{quote}\" is not on page {} or the pages around it (quote the page's words exactly, a short phrase is enough; book_read shows the text)",
+                        near + 1
+                    ));
+                };
+                let secs = payload.get("seconds").and_then(Value::as_f64).map_or(MARK_SECS, |s| s as f32).clamp(2.0, MARK_MAX);
+                let rects = line_rects(&words);
+                if let Some(v) = view {
+                    self.reveal(v, page, rects[0]);
+                } else {
+                    let k = UNIT_W / self.sizes[page].0;
+                    self.target = Some((self.tops[page] + rects[0][1] * k - 120.0).max(0.0));
+                }
+                let note = payload.get("note").and_then(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                self.marks.push(Mark { page, rects, note, born: Instant::now(), until: Instant::now() + Duration::from_secs_f32(secs) });
+                let moved = if page != near { format!(" (found on page {}, not {})", page + 1, near + 1) } else { String::new() };
+                let shown = if view.is_some() { "" } else { " The book is not on screen right now, so they will see it when they open it." };
+                summary(format!("Marked \"{}\" on {}{moved} for {secs:.0}s.{shown}", words_text(&words), self.page_name(page)))
+            }
+            other => Err(format!("unknown op {other}")),
+        }
+    }
+
+    /// A page as a PNG `w` px wide, with the human's highlights washed over it.
+    fn page_png(&self, page: usize, w: u32) -> Option<Vec<u8>> {
+        let (pw, ph) = self.sizes[page];
+        let h = (w as f32 * ph / pw).round() as u32;
+        let (w, h, rgb) = render_rgb(&self.path, page, w, h)?;
+        let mut img = image::RgbImage::from_raw(w, h, rgb)?;
+        let k = w as f32 / pw;
+        for hl in self.state.highlights.iter().filter(|hl| hl.page == page) {
+            for r in &hl.rects {
+                let (x0, y0) = ((r[0] * k).max(0.0) as u32, (r[1] * k).max(0.0) as u32);
+                let (x1, y1) = (((r[2] * k) as u32).min(w), ((r[3] * k) as u32).min(h));
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        // multiply by a warm yellow, as a highlighter does
+                        let p = img.get_pixel_mut(x, y);
+                        p[0] = (p[0] as u32 * 255 / 255) as u8;
+                        p[1] = (p[1] as u32 * 226 / 255) as u8;
+                        p[2] = (p[2] as u32 * 120 / 255) as u8;
+                    }
+                }
+            }
+        }
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+        Some(png)
+    }
+}
+
+fn mark_alpha(m: &Mark) -> f32 {
+    let born = m.born.elapsed().as_secs_f32();
+    let left = m.until.saturating_duration_since(Instant::now()).as_secs_f32();
+    (born / 0.35).min(1.0).min(left / 0.9).clamp(0.0, 1.0)
+}
+
+/// Paint the book: pages on a sunken ground, highlights, the agent's marks, the stroke being drawn.
+/// Colors are 0xRRGGBB.
+pub fn paint(scene: &Scene, window: &mut Window, edge: u32, highlight: u32, mark: u32) {
+    let rect = |r: &Rect| Bounds { origin: point(px(r.x), px(r.y)), size: size(px(r.w), px(r.h)) };
+    let color = |c: u32, a: f32| rgba((c << 8) | (a.clamp(0.0, 1.0) * 255.0) as u32);
+    for (r, img) in &scene.pages {
+        window.paint_quad(fill(rect(&Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0)), color(edge, 1.0)));
+        window.paint_quad(fill(rect(r), color(0xffffff, 1.0)));
+        if let Some(img) = img {
+            // On the device pixel grid: a fractional edge makes the sampler smear text (see papier).
+            let sf = scene.sf.max(0.5);
+            let sz = img.size(0);
+            let b = Bounds {
+                origin: point(px((r.x * sf).round() / sf), px((r.y * sf).round() / sf)),
+                size: size(px(i32::from(sz.width) as f32 / sf), px(i32::from(sz.height) as f32 / sf)),
+            };
+            let _ = window.paint_image(b, Default::default(), img.clone(), 0, false);
+        }
+    }
+    for r in &scene.highlights {
+        window.paint_quad(fill(rect(r), color(highlight, 0.36)));
+    }
+    for (r, a) in &scene.marks {
+        window.paint_quad(fill(rect(r), color(mark, 0.26 * a)));
+        window.paint_quad(fill(rect(&Rect::new(r.x, r.y + r.h - 1.0, r.w, 2.0)), color(mark, 0.85 * a)));
+    }
+    if let Some((pts, w, erase)) = &scene.live {
+        if !erase {
+            let mut pb = PathBuilder::stroke(px(*w));
+            pb.move_to(point(px(pts[0].0), px(pts[0].1)));
+            for &(x, y) in &pts[1..] {
+                pb.line_to(point(px(x), px(y)));
+            }
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color(highlight, 0.4));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const XML: &str = r#"<page width="531" height="666"><flow><block>
+        <line xMin="10" yMin="100" xMax="200" yMax="110">
+          <word xMin="10.0" yMin="100.0" xMax="40.0" yMax="110.0">Fault</word>
+          <word xMin="42.0" yMin="100.0" xMax="90.0" yMax="110.0">tolerance&#8212;A</word>
+          <word xMin="92.0" yMin="100.0" xMax="140.0" yMax="110.0">sys-</word>
+        </line>
+        <line xMin="10" yMin="112" xMax="200" yMax="122">
+          <word xMin="10.0" yMin="112.0" xMax="40.0" yMax="122.0">tem</word>
+          <word xMin="42.0" yMin="112.0" xMax="60.0" yMax="122.0">&amp;</word>
+          <word xMin="62.0" yMin="112.0" xMax="99.0" yMax="122.0">runs.</word>
+        </line></block></flow>
+        <flow><block><line><word xMin="250" yMin="640" xMax="258" yMax="650">5</word></line></block></flow></page>"#;
+
+    #[test]
+    fn words_parse_with_lines_and_entities() {
+        let w = parse_bbox(XML);
+        assert_eq!(w.len(), 7);
+        assert_eq!(w[1].text, "tolerance—A");
+        assert_eq!(w[4].text, "&");
+        assert_eq!((w[2].line, w[3].line), (1, 2));
+        assert_eq!(w[0].r, [10.0, 100.0, 40.0, 110.0]);
+    }
+
+    #[test]
+    fn quotes_match_across_hyphens_and_punctuation() {
+        let w = parse_bbox(XML);
+        assert_eq!(find_quote(&w, "tolerance - a system", 0), Some((1, 3)));
+        assert_eq!(find_quote(&w, "System & runs", 0), Some((2, 5)));
+        assert_eq!(find_quote(&w, "nowhere", 0), None);
+        assert_eq!(words_text(&w[1..=3]), "tolerance—A system");
+    }
+
+    #[test]
+    fn a_stroke_snaps_to_the_run_of_words_it_crossed() {
+        let w = parse_bbox(XML);
+        // along the first line from "tolerance" to "sys-", then down onto "tem"
+        let pts = [(50.0, 105.0), (100.0, 105.5), (130.0, 106.0), (30.0, 117.0)];
+        assert_eq!(snap(&w, &pts), Some((1, 3)));
+        let rects = line_rects(&w[1..=3]);
+        assert_eq!(rects.len(), 2);
+        // nothing printed there
+        assert_eq!(snap(&w, &[(300.0, 300.0), (350.0, 301.0)]), None);
+    }
+
+    #[test]
+    fn the_printed_page_number_is_found_in_the_margin() {
+        assert_eq!(printed_label(&parse_bbox(XML), 666.0).as_deref(), Some("5"));
+    }
+
+    #[test]
+    fn ppm_parses() {
+        let mut d = b"P6\n# c\n2 1\n255\n".to_vec();
+        d.extend_from_slice(&[255, 0, 0, 0, 0, 255]);
+        let (w, h, px) = parse_ppm(&d).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(&px[..3], &[255, 0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod check {
+    /// PDF=book.pdf cargo test book::check -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn a_real_book() {
+        use serde_json::json;
+        // The book's state goes to a scratch HOME, not the real one.
+        let home = std::env::temp_dir().join(format!("sketchpad-book-check-{}", std::process::id()));
+        unsafe { std::env::set_var("HOME", &home) };
+        let pdf = std::path::PathBuf::from(std::env::var("PDF").unwrap());
+        let mut b = super::Reader::open(&pdf).unwrap();
+        let view = super::View { body: crate::ui::Rect::new(800.0, 50.0, 700.0, 900.0), sf: 2.0 };
+        b.goto(29);
+        for _ in 0..40 {
+            b.tick(Some(view), true);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        println!("page {} pages {}", b.page(view), b.pages());
+        // drag the highlighter along the first body line of the page
+        let words = b.words(29);
+        let w = words.iter().find(|w| w.text.len() > 4 && w.r[1] > 80.0).unwrap().clone();
+        let r = b.to_window(view, 29, w.r);
+        let y = r.y + r.h / 2.0;
+        for i in 0..12 {
+            b.pen(view, r.x + i as f32 * 20.0, y, true, false);
+        }
+        match b.pen(view, r.x + 240.0, y, false, false) {
+            Some(super::PenUp::Highlighted(t)) => println!("highlighted: {t:?}"),
+            _ => panic!("no highlight"),
+        }
+        for (op, p) in [
+            ("book_status", json!({})),
+            ("book_highlights", json!({"page": 30})),
+            ("book_mark", json!({"page": 30, "quote": "Fault tolerance", "note": "this one"})),
+            ("book_mark", json!({"page": 29, "quote": "fault-tolerance"})),
+            ("book_read", json!({"start": 30})),
+        ] {
+            let v = b.op(op, &p, Some(view));
+            let s = v.to_string();
+            println!("{op}: {}\n", &s[..s.len().min(700)]);
+        }
+        let v = b.op("book_look", &json!({"page": 30}), Some(view));
+        assert!(v["image"].as_str().unwrap().len() > 10_000);
+        assert_eq!(b.marks.len(), 2);
+        drop(b);
+        let _ = std::fs::remove_dir_all(home);
+    }
+}

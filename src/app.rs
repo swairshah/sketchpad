@@ -23,6 +23,7 @@ use gpui::{
 use serde_json::{Value, json};
 
 use crate::{
+    book,
     code,
     dictation,
     diff,
@@ -208,6 +209,15 @@ struct CodeTouch {
     moved: f32,
 }
 
+/// A finger on the book: where it came down and is now, how far it went, and how fast it is going (px/s).
+struct BookTouch {
+    start: (f32, f32),
+    last: (f32, f32),
+    at: Instant,
+    moved: f32,
+    speed: f32,
+}
+
 struct Anim {
     target: Target,
     stroke: Stroke,
@@ -278,6 +288,17 @@ struct Side {
 }
 
 const SIDE_SLIDE: f32 = 0.22;
+/// The narrowest the panel can be dragged, and the least it leaves the notebook.
+const SIDE_MIN: f32 = 280.0;
+const NOTEBOOK_MIN: f32 = 340.0;
+
+/// What the side panel can show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Face {
+    Book,
+    Code,
+    Progress,
+}
 
 impl Side {
     /// How far out the panel is right now (0 closed .. 1 open), eased.
@@ -326,6 +347,14 @@ pub struct Pad {
     side_touch: bool,
     /// The side panel is turned to the skill map rather than the code.
     progress: bool,
+    /// The PDF read beside the notebook, and whether the panel shows it (rather than the code or skill map).
+    book: Option<book::Reader>,
+    book_front: bool,
+    book_touch: Option<BookTouch>,
+    /// The panel's width as dragged by its grip, a fraction of the window, for each face (book, code, skill map).
+    side_fracs: [Option<f32>; 3],
+    /// The grip is being dragged.
+    side_resizing: bool,
     /// The notebook's scale on screen (it shrinks to fit a narrow window).
     zoom: f32,
     /// The human's text size (ctrl+= / ctrl+- / ctrl+0), a factor on `zoom`.
@@ -609,6 +638,15 @@ impl Pad {
             side_pen: false,
             side_touch: false,
             progress: false,
+            book: None,
+            book_front: false,
+            book_touch: None,
+            side_fracs: {
+                let saved = load_settings();
+                let f = |k: &str| saved["side_widths"][k].as_f64().map(|v| v as f32);
+                [f("book"), f("code"), f("progress")]
+            },
+            side_resizing: false,
             zoom: 1.0,
             text_scale: settings.get("text_scale").and_then(Value::as_f64).map_or(1.0, |v| v as f32),
             scale: 1.5,
@@ -796,13 +834,31 @@ impl Pad {
         }
     }
 
-    /// The panel shows the skill map: there is one, and the code is not in front of it.
+    /// The panel shows the book: there is one, and it was put in front.
+    fn book_shown(&self) -> bool {
+        self.book.is_some() && self.book_front
+    }
+
+    /// The panel shows the skill map: there is one, and neither the book nor the code is in front of it.
     fn progress_shown(&self) -> bool {
-        self.nb.skills.is_some() && (self.progress || self.code.is_none())
+        !self.book_shown() && self.nb.skills.is_some() && (self.progress || self.code.is_none())
     }
 
     fn code_shown(&self) -> bool {
-        self.code.is_some() && !self.progress_shown()
+        !self.book_shown() && self.code.is_some() && !self.progress_shown()
+    }
+
+    /// The face the panel shows.
+    fn face(&self) -> Option<Face> {
+        if self.book_shown() {
+            Some(Face::Book)
+        } else if self.progress_shown() {
+            Some(Face::Progress)
+        } else if self.code.is_some() {
+            Some(Face::Code)
+        } else {
+            self.book.is_some().then_some(Face::Book)
+        }
     }
 
     /// Turn the panel to the skill map (`:progress`).
@@ -811,33 +867,75 @@ impl Pad {
             return self.toast("No skill map yet (ask to be taught something)");
         }
         self.progress = true;
+        self.book_front = false;
         self.open_side(focus);
     }
 
-    /// The control in the panel's head that turns it to its other face, when it has both a file and
-    /// a skill map: where it is, what it says, and whether it leads to the skill map.
-    fn side_switch(&self) -> Option<(Rect, String, bool)> {
+    /// The control in the panel's head that turns it to its next face, when it has more than one (the
+    /// book, a file, the skill map): where it is, what it says, and the face it leads to.
+    fn side_switch(&self) -> Option<(Rect, String, Face)> {
         let (_, close) = self.side_layout()?;
-        let doc = self.code.as_ref()?;
-        self.nb.skills.as_ref()?;
-        let to_progress = !self.progress;
-        let label = if to_progress { "progress".to_owned() } else { doc.name() };
+        let faces: Vec<Face> = [
+            self.book.is_some().then_some(Face::Book),
+            self.code.is_some().then_some(Face::Code),
+            self.nb.skills.is_some().then_some(Face::Progress),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let now = self.face()?;
+        let at = faces.iter().position(|f| *f == now)?;
+        let next = *faces.get((at + 1) % faces.len()).filter(|f| **f != now)?;
+        let label = match next {
+            Face::Book => "book".to_owned(),
+            Face::Code => self.code.as_ref()?.name(),
+            Face::Progress => "progress".to_owned(),
+        };
         let w = label.chars().count() as f32 * 6.4 + 18.0;
-        Some((Rect::new(close.x - 6.0 - w, close.y + 2.0, w, 22.0), label, to_progress))
+        Some((Rect::new(close.x - 6.0 - w, close.y + 2.0, w, 22.0), label, next))
     }
 
-    fn turn_side(&mut self, to_progress: bool) {
-        self.progress = to_progress;
+    fn turn_side(&mut self, face: Face) {
+        self.book_front = face == Face::Book;
+        self.progress = face == Face::Progress;
         self.code_reveal();
     }
 
     /// The panel's width when fully out.
     fn side_full_width(&self) -> f32 {
-        if self.code_shown() {
+        if let Some(f) = self.face().and_then(|f| self.side_fracs[f as usize]) {
+            return (self.window_w * f).clamp(SIDE_MIN, (self.window_w - NOTEBOOK_MIN).max(SIDE_MIN));
+        }
+        if self.code_shown() || self.book_shown() {
             // Code wants columns: about 90 of them at 100%.
             return (self.window_w * 0.5).clamp(420.0, 880.0).min(self.window_w * 0.62);
         }
         (self.window_w * 0.36).clamp(300.0, 520.0).min(self.window_w * 0.6)
+    }
+
+    /// The grip on the panel's left edge (window px), while it is out.
+    fn side_grip(&self) -> Option<Rect> {
+        let (card, _) = self.side_layout()?;
+        self.side_open().then(|| Rect::new(card.x, card.y + 44.0, 12.0, (card.h - 88.0).max(20.0)))
+    }
+
+    /// Drag the panel's left edge to `x` (window px): its width for the face it shows.
+    fn resize_side(&mut self, x: f32) {
+        let Some(face) = self.face() else { return };
+        let w = (self.window_w - x + 2.0).clamp(SIDE_MIN, (self.window_w - NOTEBOOK_MIN).max(SIDE_MIN));
+        self.side_fracs[face as usize] = Some(w / self.window_w.max(1.0));
+        if let Some(side) = self.side.as_mut() {
+            side.from = 1.0;
+        }
+    }
+
+    /// Let go of the grip: the widths are kept for next time.
+    fn end_resize(&mut self) {
+        if std::mem::take(&mut self.side_resizing) {
+            let [b, c, p] = self.side_fracs;
+            save_setting("side_widths", json!({"book": b, "code": c, "progress": p}));
+            self.code_reveal();
+        }
     }
 
     /// The window width the panel takes from the notebook right now.
@@ -860,8 +958,8 @@ impl Pad {
 
     /// The pen or a finger came down on the panel.
     fn side_tap(&mut self, x: f32, y: f32) {
-        if let Some((_, _, to_progress)) = self.side_switch().filter(|(r, ..)| r.contains(x, y)) {
-            return self.turn_side(to_progress);
+        if let Some((_, _, face)) = self.side_switch().filter(|(r, ..)| r.contains(x, y)) {
+            return self.turn_side(face);
         }
         match self.side_layout() {
             Some((_, close)) if close.contains(x, y) => self.close_side(),
@@ -872,6 +970,9 @@ impl Pad {
     fn side_key(&mut self, key: &vim::Key, cx: &mut Context<Self>) {
         if self.code_shown() {
             return self.code_key(key, cx);
+        }
+        if self.side.as_ref().is_some_and(|s| s.command.is_none()) && key.ch.as_deref() != Some(":") && self.book_key(key) {
+            return;
         }
         let Some(side) = self.side.as_mut() else { return };
         let Some(mut cmd) = side.command.take() else {
@@ -897,7 +998,22 @@ impl Pad {
                 }
                 "code" => self.open_code(None, true),
                 "progress" => self.show_progress(true),
-                other => self.toast(format!("Not a side panel command: :{other}  (try :q)")),
+                "book" => {
+                    if let Err(e) = self.open_book(None, true) {
+                        self.toast(e);
+                    }
+                }
+                c if c.starts_with("book ") => {
+                    if let Err(e) = self.open_book(Some(&c[5..]), true) {
+                        self.toast(e);
+                    }
+                }
+                n if self.book_shown() && n.parse::<usize>().is_ok() => {
+                    if let Some(b) = self.book.as_mut() {
+                        b.goto(n.parse::<usize>().unwrap_or(1).saturating_sub(1));
+                    }
+                }
+                other => self.toast(format!("Not a side panel command: :{other}  (try :q, :book <pdf>, :<page>)")),
             },
             _ => {
                 if let Some(ch) = key.ch.as_ref().filter(|c| !key.ctrl && !c.chars().any(char::is_control)) {
@@ -915,6 +1031,162 @@ impl Pad {
             "progress" => self.show_progress(true),
             "code" => self.open_code(None, true),
             c if c.starts_with("code ") => self.open_code(Some(c[5..].trim()), true),
+            "book" | "read" => {
+                if let Err(e) = self.open_book(None, true) {
+                    self.toast(e);
+                }
+            }
+            c if c.starts_with("book ") || c.starts_with("read ") => {
+                if let Err(e) = self.open_book(Some(&c[5..]), true) {
+                    self.toast(e);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    // ------------------------------------------------------------- book
+
+    /// Where the book is in the window, while the side panel shows it.
+    fn book_view(&self) -> Option<book::View> {
+        if !self.book_shown() {
+            return None;
+        }
+        let (card, _) = self.side_layout()?;
+        let body = Rect::new(card.x, card.y + SIDE_HEAD, card.w, (card.h - SIDE_HEAD - STATUS_H).max(10.0));
+        Some(book::View { body, sf: self.scale.max(1.0) })
+    }
+
+    fn in_book(&self, x: f32, y: f32) -> bool {
+        self.side_open() && self.book_view().is_some_and(|v| v.body.contains(x, y))
+    }
+
+    /// Open a PDF in the side panel (None: the one open now, or the last one read).
+    fn open_book(&mut self, path: Option<&str>, focus: bool) -> Result<(), String> {
+        let path = match path.filter(|p| !p.trim().is_empty()) {
+            Some(p) => {
+                let p = code::expand_home(p.trim());
+                if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_default().join(p) }
+            }
+            None if self.book.is_some() => {
+                self.book_front = true;
+                self.open_side(focus);
+                return Ok(());
+            }
+            None => match load_settings().get("book").and_then(Value::as_str) {
+                Some(p) => PathBuf::from(p),
+                None => return Err("Which book? :book <path to a pdf>".to_owned()),
+            },
+        };
+        let same = self.book.as_ref().is_some_and(|b| path.canonicalize().is_ok_and(|p| p == b.path));
+        if !same {
+            let reader = book::Reader::open(&path)?;
+            save_setting("book", json!(reader.path));
+            // the old one's pages go back to the GPU on the next frame
+            if let Some(mut old) = self.book.replace(reader) {
+                let images = std::mem::take(&mut old.retired);
+                if let Some(b) = self.book.as_mut() {
+                    b.retired.extend(images);
+                }
+            }
+        }
+        self.book_front = true;
+        self.progress = false;
+        self.open_side(focus);
+        Ok(())
+    }
+
+    /// The pen (or a mouse drag) on the book: highlights, or rubs them out.
+    fn book_pen_event(&mut self, x: f32, y: f32, touching: bool, rubber: bool) {
+        let Some(view) = self.book_view() else {
+            if let Some(b) = self.book.as_mut() {
+                b.cancel();
+            }
+            return;
+        };
+        let erase = rubber || self.tool == Tool::Eraser;
+        let Some(b) = self.book.as_mut() else { return };
+        if touching && !b.inking() {
+            b.stop();
+            self.focus_side(true);
+        }
+        let Some(b) = self.book.as_mut() else { return };
+        match b.pen(view, x, y, touching, erase) {
+            Some(book::PenUp::Highlighted(text)) => {
+                if text.is_empty() {
+                    self.toast("No text under that: kept as a highlighted area");
+                }
+            }
+            Some(book::PenUp::Erased(n)) => self.toast(format!("Removed {n} highlight(s)")),
+            _ => {}
+        }
+    }
+
+    /// A finger on the book: drags scroll it (and fling it on); a tap gives the panel the keyboard.
+    fn book_touch_event(&mut self, centroid: Option<(f32, f32)>) -> bool {
+        let Some(view) = self.book_view() else {
+            self.book_touch = None;
+            return false;
+        };
+        match (centroid, self.book_touch.as_mut()) {
+            (Some(c), None) => {
+                if let Some(b) = self.book.as_mut() {
+                    b.stop();
+                }
+                self.focus_side(true);
+                self.book_touch = Some(BookTouch { start: c, last: c, at: Instant::now(), moved: 0.0, speed: 0.0 });
+            }
+            (Some(c), Some(t)) => {
+                let dy = c.1 - t.last.1;
+                let dt = t.at.elapsed().as_secs_f32().max(0.001);
+                t.moved = t.moved.max((c.0 - t.start.0).hypot(c.1 - t.start.1));
+                t.speed = t.speed * 0.6 + (-dy / dt) * 0.4;
+                t.last = c;
+                t.at = Instant::now();
+                if t.moved > 8.0 {
+                    if let Some(b) = self.book.as_mut() {
+                        b.scroll_by(view, -dy);
+                    }
+                }
+            }
+            (None, Some(_)) => {
+                let t = self.book_touch.take().unwrap();
+                if t.moved > 8.0 && t.at.elapsed() < Duration::from_millis(80) {
+                    if let Some(b) = self.book.as_mut() {
+                        b.fling(view, t.speed);
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+        true
+    }
+
+    /// A key for the book (the panel has the keyboard and shows it). False: not a book key.
+    fn book_key(&mut self, key: &vim::Key) -> bool {
+        let Some(view) = self.book_view() else { return false };
+        let Some(b) = self.book.as_mut() else { return false };
+        let page = view.body.h - 2.0 * book::MARGIN;
+        let ch = key.ch.as_deref().filter(|_| !key.ctrl);
+        match (key.key.as_str(), ch, key.ctrl) {
+            ("down", ..) | (_, Some("j"), _) => b.scroll_by(view, 60.0),
+            ("up", ..) | (_, Some("k"), _) => b.scroll_by(view, -60.0),
+            ("pagedown", ..) | ("space", _, false) | (_, Some(" "), _) | ("d", _, true) => b.scroll_by(view, page * 0.9),
+            ("pageup", ..) | ("u", _, true) | (_, Some("b"), _) => b.scroll_by(view, -page * 0.9),
+            (_, Some("n"), _) | ("right", ..) => {
+                let p = b.page(view);
+                b.goto(p + 1);
+            }
+            (_, Some("p"), _) | ("left", ..) => {
+                let p = b.page(view);
+                b.goto(p.saturating_sub(1));
+            }
+            ("home", ..) => b.goto(0),
+            ("end", ..) | (_, Some("G"), _) => {
+                let n = b.pages();
+                b.goto(n - 1);
+            }
             _ => return false,
         }
         true
@@ -958,6 +1230,7 @@ impl Pad {
     /// Open a file in the code editor (None: the one open last, or a scratch file).
     fn open_code(&mut self, path: Option<&str>, focus: bool) {
         self.progress = false;
+        self.book_front = false;
         let path = match path.filter(|p| !p.is_empty()) {
             Some(p) => {
                 let p = code::expand_home(p);
@@ -1925,6 +2198,23 @@ impl Pad {
         (out, news)
     }
 
+    /// What the agent hears about the book with a message: while it is on screen, or when the human
+    /// read or highlighted something since the agent's last look.
+    fn book_context(&mut self) -> String {
+        let view = self.book_view().filter(|_| self.side_open());
+        let where_ = match (self.side_open(), self.book_shown()) {
+            (true, true) => "on screen",
+            (true, false) => "behind another face of the panel right now",
+            (false, _) => "the panel is closed right now",
+        };
+        let Some(b) = self.book.as_mut() else { return String::new() };
+        let (fresh, read) = b.news();
+        if view.is_none() && fresh == 0 && !read {
+            return String::new();
+        }
+        b.context(view, where_)
+    }
+
     /// Send a message (typed text, a comment on a passage, or just ink).
     /// `quote` is (what it is, the passage) for a comment on a passage.
     fn send(&mut self, text: String, quote: Option<(String, String)>) -> bool {
@@ -2009,6 +2299,7 @@ impl Pad {
         context.push_str("\n</notebook>");
         let (code_context, code_news) = self.code_context(&mut images);
         context.push_str(&code_context);
+        context.push_str(&self.book_context());
         // Marks made while dictating: what each [mark N] in the message is.
         let marks: Vec<String> = self.dictated.drain(..).filter(|m| body_has_tag(&text, m.n)).map(|m| format!("‹{}›: {}", m.n, m.what)).collect();
         if !marks.is_empty() {
@@ -2380,6 +2671,7 @@ impl Pad {
                     return json!({"ok": false, "error": e});
                 }
                 self.progress = false;
+                self.book_front = false;
                 // The human may be typing: the panel opens beside them without taking the keyboard.
                 self.open_side(false);
                 let line = payload.get("line").and_then(Value::as_u64).map(|l| l as usize);
@@ -2469,6 +2761,26 @@ impl Pad {
                     self.anims.push_back(Anim { target: Target::Code, stroke, shown: 1 });
                 }
                 json!({"ok": true, "summary": format!("Marked {n} item(s) on the code.")})
+            }
+            "book_open" => {
+                let path = payload.get("path").and_then(Value::as_str);
+                if let Err(e) = self.open_book(path, false) {
+                    return json!({"ok": false, "error": e});
+                }
+                let view = self.book_view();
+                let b = self.book.as_mut().unwrap();
+                if let Some(p) = payload.get("page").and_then(Value::as_u64).filter(|&p| p >= 1) {
+                    b.goto(p as usize - 1);
+                }
+                let r = b.op("book_status", &json!({}), view);
+                json!({"ok": true, "summary": format!("The book is open in the side panel. {}", r["summary"].as_str().unwrap_or(""))})
+            }
+            op if op.starts_with("book_") => {
+                let view = self.book_view().filter(|_| self.side_open());
+                match self.book.as_mut() {
+                    Some(b) => b.op(op, payload, view),
+                    None => json!({"ok": false, "error": "no book is open (book_open opens one, or the human types :book <pdf>)"}),
+                }
             }
             other => json!({"ok": false, "error": format!("unknown op {other}")}),
         }
@@ -2739,6 +3051,27 @@ impl Pad {
                     self.pen_on_chrome = true;
                     return true;
                 }
+                // On the panel's grip: drag its edge.
+                if self.side_resizing || (touching && !self.pen_down && self.side_grip().is_some_and(|g| g.contains(x, y))) {
+                    self.pen_hover = None;
+                    self.pen_in_range = in_range;
+                    if touching {
+                        self.side_resizing = true;
+                        self.resize_side(x);
+                    } else {
+                        self.end_resize();
+                    }
+                    return true;
+                }
+                // On the book: the pen highlights (its other end, or the eraser tool, rubs highlights out).
+                let book_inking = self.book.as_ref().is_some_and(|b| b.inking());
+                if book_inking || (!self.pen_down && !self.side_pen && !self.code_pen && touching && self.in_book(x, y)) {
+                    self.pen_hover = None;
+                    self.pen_in_range = in_range;
+                    self.rubber = rubber;
+                    self.book_pen_event(x, y, touching, rubber);
+                    return true;
+                }
                 // On the code: ink stays with the code it marks.
                 if self.code_pen || (!self.pen_down && !self.side_pen && self.in_code(x, y)) {
                     self.pen_hover = None;
@@ -2825,6 +3158,7 @@ impl Pad {
         let pen_near = self.pen_in_range
             || self.pen_down
             || self.code_pen
+            || self.book.as_ref().is_some_and(|b| b.inking())
             || self.pen_left_at.is_some_and(|t| t.elapsed() < Duration::from_millis(600));
         if !contacts.is_empty() && (self.touch_blocked || pen_near || palm || !self.takes_input()) {
             if !self.touch_blocked {
@@ -2845,6 +3179,7 @@ impl Pad {
                     }
                 }
                 self.code_touch = None;
+                self.book_touch = None;
                 self.side_touch = false;
                 return true;
             }
@@ -2861,13 +3196,30 @@ impl Pad {
         });
 
         if self.gesture.is_none() {
+            if self.side_resizing {
+                match centroid {
+                    Some(c) => self.resize_side(c.0),
+                    None => self.end_resize(),
+                }
+                return true;
+            }
+            if let Some(c) = centroid.filter(|c| !self.side_touch && self.side_grip().is_some_and(|g| g.contains(c.0, c.1))) {
+                self.side_resizing = true;
+                self.resize_side(c.0);
+                return true;
+            }
             if self.side_touch {
                 self.side_touch = n > 0;
+                if self.book_touch.is_some() {
+                    return self.book_touch_event(centroid);
+                }
                 return self.code_touch_event(centroid);
             }
             if let Some(c) = centroid.filter(|c| self.in_side(c.0, c.1)) {
                 self.side_touch = true;
-                if self.in_code(c.0, c.1) {
+                if self.in_book(c.0, c.1) {
+                    return self.book_touch_event(Some(c));
+                } else if self.in_code(c.0, c.1) {
                     self.focus_side(true);
                     self.code_touch = Some(CodeTouch { start: c, last: c, moved: 0.0 });
                 } else {
@@ -4261,6 +4613,12 @@ impl Pad {
             let ms = since.elapsed().as_millis() % 1000;
             dirty |= ms < 16;
         }
+        // The book: pages rendered as they come into view, the glide, the reading log, the agent's marks fading.
+        let reading = self.side_open() && self.window_active;
+        let view = self.book_view();
+        if let Some(b) = self.book.as_mut() {
+            dirty |= b.tick(view, reading && view.is_some());
+        }
         // The code editor: autosave after a pause, take changes made on disk, fade the agent's edit flashes.
         let mut note = None;
         let mut saved = false;
@@ -5590,7 +5948,32 @@ impl Pad {
         let focused = side.focused;
         let mono_small = |color: u32| div().font_family(mono()).text_size(px(11.0)).text_color(rgb(color));
         let switch = self.side_switch();
+        let book = self.book.as_ref().zip(self.book_view());
         let (head, body, foot) = match (self.code.as_ref(), self.code_geom()) {
+            _ if book.is_some() => {
+                let (b, view) = book.unwrap();
+                let page = b.page(view);
+                let head = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_w_0()
+                    .pr(px(40.0 + switch.as_ref().map_or(0.0, |(r, ..)| r.w + 6.0)))
+                    .child(div().min_w_0().truncate().font_family(serif()).text_size(px(13.5)).text_color(rgb(p().ink)).child(b.title.clone()));
+                let left = match &side.command {
+                    Some(cmd) => mono_small(p().ink).child(format!(":{cmd}▏")),
+                    None if focused => mono_small(p().faint).child("j/k scroll · n/p page · :N go to · pen highlights"),
+                    None => mono_small(p().faint).child("ctrl+w focus · pen highlights"),
+                };
+                let foot = div()
+                    .flex()
+                    .w_full()
+                    .items_center()
+                    .child(left)
+                    .child(div().flex_1())
+                    .child(mono_small(p().muted).child(format!("{} / {}", page + 1, b.pages())));
+                (head.into_any_element(), self.render_book(b, view, cx), foot.into_any_element())
+            }
             (Some(doc), Some(g)) => {
                 let e = &doc.editor;
                 let dir = doc.path.parent().map(|d| {
@@ -5723,7 +6106,70 @@ impl Pad {
                         }),
                     ),
             )
-            .when_some(switch, |el, (rect, label, to_progress)| {
+            .when_some(self.side_grip(), |el, grip| {
+                let resizing = self.side_resizing;
+                let pad = cx.entity().downgrade();
+                el.child(
+                    abs(grip.relative_to(card))
+                        .id("side-grip")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .group("grip")
+                        .child(
+                            div()
+                                .w(px(4.0))
+                                .h(px(44.0))
+                                .rounded_full()
+                                .bg(rgb(if resizing { p().terra } else { p().rule_strong }))
+                                .opacity(if resizing { 1.0 } else { 0.55 })
+                                .group_hover("grip", |s| s.opacity(1.0)),
+                        )
+                        // While dragging, follow the mouse anywhere in the window (it soon leaves the grip).
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |_, _, window, _| {
+                                    if !resizing {
+                                        return;
+                                    }
+                                    let moved = pad.clone();
+                                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                                        if phase == gpui::DispatchPhase::Bubble {
+                                            let _ = moved.update(cx, |this, cx| {
+                                                this.resize_side(f32::from(ev.position.x));
+                                                cx.notify();
+                                            });
+                                        }
+                                    });
+                                    let up = pad.clone();
+                                    window.on_mouse_event(move |_: &gpui::MouseUpEvent, phase, _, cx| {
+                                        if phase == gpui::DispatchPhase::Bubble {
+                                            let _ = up.update(cx, |this, cx| {
+                                                this.end_resize();
+                                                cx.notify();
+                                            });
+                                        }
+                                    });
+                                },
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                if !this.pen_in_range {
+                                    this.side_resizing = true;
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
+            .when_some(switch, |el, (rect, label, face)| {
                 el.child(
                     abs(rect.relative_to(card))
                         .id("side-switch")
@@ -5740,7 +6186,7 @@ impl Pad {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                this.turn_side(to_progress);
+                                this.turn_side(face);
                                 cx.stop_propagation();
                                 cx.notify();
                             }),
@@ -5748,6 +6194,84 @@ impl Pad {
                 )
             });
         Some(el.into_any_element())
+    }
+
+    /// The book's pages, the human's highlights, the agent's marks and notes. The pen comes in raw
+    /// (on_input); the mouse highlights by dragging, and the wheel scrolls.
+    fn render_book(&self, b: &book::Reader, view: book::View, cx: &mut Context<Self>) -> AnyElement {
+        let scene = b.scene(view);
+        let (edge, hl, mark) = (p().rule_strong, 0xf2c230, p().terra);
+        let origin = (view.body.x, view.body.y);
+        let notes = b.notes(view).into_iter().map(|n| {
+            div()
+                .absolute()
+                .left(px(n.x - origin.0))
+                .top(px(n.y - origin.1))
+                .max_w(px(n.w))
+                .opacity(n.alpha)
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .bg(tint(p().tray, 0xee))
+                .border_1()
+                .border_color(tint(p().terra, 0x66))
+                .font_family(serif())
+                .italic()
+                .text_size(px(14.0))
+                .line_height(px(18.0))
+                .text_color(rgb(p().terra))
+                .child(n.text)
+        });
+        div()
+            .id("book")
+            .relative()
+            .flex_1()
+            .overflow_hidden()
+            .bg(rgb(p().sunken))
+            .cursor(CursorStyle::IBeam)
+            .child(canvas(|_, _, _| {}, move |_, _, window, _| book::paint(&scene, window, edge, hl, mark)).absolute().size_full())
+            .children(notes)
+            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                let d = f32::from(ev.delta.pixel_delta(px(40.0)).y);
+                if let (Some(view), Some(b)) = (this.book_view(), this.book.as_mut()) {
+                    b.scroll_by(view, -d);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window);
+                    // The pen is read raw: a pointer the compositor makes from it would draw twice.
+                    if this.pen_in_range {
+                        return;
+                    }
+                    let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
+                    this.book_pen_event(x, y, true, false);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if !this.pen_in_range && ev.pressed_button == Some(MouseButton::Left) && this.book.as_ref().is_some_and(|b| b.inking()) {
+                    let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
+                    this.book_pen_event(x, y, true, false);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &gpui::MouseUpEvent, _, cx| {
+                    if this.pen_in_range {
+                        return;
+                    }
+                    let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
+                    this.book_pen_event(x, y, false, false);
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
     }
 
     /// The skill map: each subskill with its level as five steps, the one in focus in terracotta,
@@ -6109,6 +6633,13 @@ impl Pad {
             "edit" => "Edited",
             "skill" => "Using skill",
             "code_read" => "Read code",
+            "book_open" => "Opened book",
+            "book_status" => "Checked the book",
+            "book_highlights" => "Read your highlights",
+            "book_read" => "Read pages",
+            "book_look" => "Looked at page",
+            "book_mark" => "Marked",
+            "book_goto" => "Turned to",
             "code_edit" => "Edited code",
             other => other,
         };
@@ -6835,6 +7366,12 @@ impl Render for Pad {
         self.zoom = ((self.viewport.0 - 70.0) / (COL_W + 140.0)).clamp(0.5, 1.0) * self.text_scale;
         ZOOM.with(|z| z.set(self.zoom));
         self.scale = window.scale_factor();
+        // Pages the book no longer shows give their GPU textures back.
+        if let Some(b) = self.book.as_mut() {
+            for img in b.retired.drain(..) {
+                let _ = window.drop_image(img);
+            }
+        }
         self.window_active = window.is_window_active();
         if self.code.is_some() {
             // The code font's cell, so ink and the agent's marks land on the right characters.

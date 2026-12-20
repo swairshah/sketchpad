@@ -263,6 +263,106 @@ const codeMarkTool = defineTool({
 	},
 });
 
+// ---------------------------------------------------------------------------------------------- the book
+
+const PAGE = Type.Number({ description: "1-based, as the PDF numbers its pages (printed page numbers can differ)" });
+
+const bookOpenTool = defineTool({
+	name: "book_open",
+	description:
+		"Open a PDF in the side panel beside the notebook, for the human to read (and highlight with their pen) while you talk " +
+		"about it. With no path it brings back the book open now, or the last one read. It opens without taking the keyboard.",
+	parameters: Type.Object({
+		path: Type.Optional(Type.String({ description: "absolute path to a .pdf" })),
+		page: Type.Optional(PAGE),
+	}),
+	async execute(args) {
+		return codeOp("book_open", { path: args.path, page: args.page });
+	},
+});
+
+const bookStatusTool = defineTool({
+	name: "book_status",
+	description:
+		"Where the human is in the book: the page they are on and the pages on screen, what they read in the last hour and " +
+		"since your previous turn, and how many highlights they have made.",
+	parameters: Type.Object({}),
+	async execute() {
+		return codeOp("book_status", {});
+	},
+});
+
+const bookHighlightsTool = defineTool({
+	name: "book_highlights",
+	description:
+		"The human's highlights in the book (the words they marked with the pen, with page and when): all of them, those on " +
+		"one page, or those made since your previous turn.",
+	parameters: Type.Object({
+		page: Type.Optional(PAGE),
+		since: Type.Optional(Type.String({ description: "all (default) | last_turn | hour | today" })),
+		limit: Type.Optional(Type.Number()),
+	}),
+	async execute(args) {
+		return codeOp("book_highlights", { page: args.page, since: args.since, limit: args.limit });
+	},
+});
+
+const bookReadTool = defineTool({
+	name: "book_read",
+	description: "The text of pages of the book (up to 20 at a time; by default the page the human is on).",
+	parameters: Type.Object({ start: Type.Optional(PAGE), end: Type.Optional(PAGE) }),
+	async execute(args) {
+		return codeOp("book_read", { start: args.start, end: args.end });
+	},
+});
+
+const bookLookTool = defineTool({
+	name: "book_look",
+	description:
+		"See a page of the book as an image, with the human's highlights on it: for figures, equations, diagrams, tables, or " +
+		"pages with no text layer (by default the page the human is on).",
+	parameters: Type.Object({ page: Type.Optional(PAGE) }),
+	async execute(args) {
+		const result = await canvas("book_look", { page: args.page });
+		if (!result?.ok) throw new Error(result?.error ?? "book_look failed");
+		return {
+			output: [
+				{ type: "text" as const, text: result.summary ?? "The page." },
+				{ type: "image" as const, data: result.image, mimeType: "image/png" },
+			],
+		};
+	},
+});
+
+const bookMarkTool = defineTool({
+	name: "book_mark",
+	description:
+		"Point at a passage in the book: it is washed in your terracotta for a while (20 s unless you say), with an optional " +
+		"short note under it, and the book scrolls to it. Give the passage's words exactly as printed (a short distinctive " +
+		"phrase is enough; punctuation and line breaks don't matter) and its page; neighbouring pages are searched too. These " +
+		"marks are temporary and never become the human's highlights. clear: true removes your marks.",
+	parameters: Type.Object({
+		quote: Type.Optional(Type.String()),
+		page: Type.Optional(PAGE),
+		note: Type.Optional(Type.String({ description: "a few words shown under the passage" })),
+		seconds: Type.Optional(Type.Number({ description: "how long it stays, 2-600" })),
+		occurrence: Type.Optional(Type.Number({ description: "which occurrence on the page, from 1, when the phrase repeats" })),
+		clear: Type.Optional(Type.Boolean()),
+	}),
+	async execute(args) {
+		return codeOp("book_mark", { ...args });
+	},
+});
+
+const bookGotoTool = defineTool({
+	name: "book_goto",
+	description: "Turn the book to a page. Only when the human asks to go somewhere or it clearly helps; it moves them.",
+	parameters: Type.Object({ page: PAGE }),
+	async execute(args) {
+		return codeOp("book_goto", { page: args.page });
+	},
+});
+
 // ---------------------------------------------------------------------------------------------- the human's browser
 
 /** `sketchpad browser …`: the human's own Chromium, through its extension, in background tabs. */
@@ -499,7 +599,8 @@ How you answer:
 - If you mark a checkpoint, use the current <timeline_turn> ID after the full visible answer. Write the takeaway in the human's language. Omit mark IDs, raw markup and answers to open exercises. Never narrate the tool call.
 - Be concise and warm. Never use emojis.
 - You also have read/write/edit/bash tools in a scratch workspace (${WORKSPACE}); use them when running code or computing something actually helps.
-- Code editor: the side panel can hold one file in a real editor (code_open). Use it when code is the subject: the human wants to write, read, debug or be walked through code. While it is open, each of their messages tells you the file, their cursor and selection, the text when it changed, and where they drew on it (lines and columns, plus a picture). Point at code with code_mark rather than quoting it at length; change it with code_edit so they see the change happen. Short snippets that are just part of an answer still belong in your reply as fenced code.${SKILL_LIST}`;
+- Code editor: the side panel can hold one file in a real editor (code_open). Use it when code is the subject: the human wants to write, read, debug or be walked through code. While it is open, each of their messages tells you the file, their cursor and selection, the text when it changed, and where they drew on it (lines and columns, plus a picture). Point at code with code_mark rather than quoting it at length; change it with code_edit so they see the change happen. Short snippets that are just part of an answer still belong in your reply as fenced code.
+- Book: the side panel can also hold a PDF the human is reading (book_open, or they type :book <pdf>). They highlight passages with the pen; each message tells you their page and what they read and highlighted since your last look. Ask for more with book_status, book_highlights (by page, or since your previous turn), book_read (a page's text) and book_look (a page as an image). To show them a passage, book_mark it (it fades by itself) rather than only citing a page; book_goto only when they ask to go somewhere. Their highlights are theirs: discuss them, never change them.${SKILL_LIST}`;
 
 // ---------------------------------------------------------------------------------------------- the harness
 
@@ -530,6 +631,13 @@ async function main(): Promise<void> {
 				codeReadTool,
 				codeEditTool,
 				codeMarkTool,
+				bookOpenTool,
+				bookStatusTool,
+				bookHighlightsTool,
+				bookReadTool,
+				bookLookTool,
+				bookMarkTool,
+				bookGotoTool,
 				sidePanelTool,
 				browserSearchTool,
 				browserReadTool,

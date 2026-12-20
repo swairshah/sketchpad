@@ -1,4 +1,5 @@
 mod app;
+mod book;
 mod bridge;
 mod code;
 mod cli;
