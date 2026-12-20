@@ -364,6 +364,7 @@ pub struct Pad {
     window_active: bool,
     scroll: f32,
     scroll_target: Option<f32>,
+    opening_notebook: bool,
     /// Fling velocity after a finger scroll (px/s), decaying.
     momentum: f32,
     motion: crate::motion::Motion,
@@ -424,6 +425,7 @@ pub struct Pad {
     term_focus: Option<u64>,
     /// Scroll the comment box into view once it's laid out (it just opened, or grew).
     reveal_comment: bool,
+    reveal_transcript: bool,
     /// The last object removed with backspace (index, block), for ctrl+z.
     removed: Option<(usize, Block)>,
     comment_rows: (Vec<(usize, usize, usize)>, Vec<Vec<f32>>),
@@ -653,6 +655,7 @@ impl Pad {
             window_active: true,
             scroll: 0.0,
             scroll_target: None,
+            opening_notebook: true,
             momentum: 0.0,
             motion: Default::default(),
             pad_last: None,
@@ -701,6 +704,7 @@ impl Pad {
             term_focus: None,
             removed: None,
             reveal_comment: false,
+            reveal_transcript: false,
             comment_rows: (Vec::new(), Vec::new()),
             stroke_by_pen: false,
             pending: None,
@@ -761,7 +765,6 @@ impl Pad {
         if let Some(parts) = pad.nb.open_agent() {
             parts.retain(|p| !matches!(p, Part::Text(t) if t.trim().is_empty()));
         }
-        pad.scroll_target = Some(f32::MAX); // land on the composer
         pad
     }
 
@@ -1617,7 +1620,11 @@ impl Pad {
     /// Handwriting below the conversation pushes the composer (and everything
     /// after it) down, so text never runs over ink. Returns the extra room.
     fn ink_room(&self) -> f32 {
-        let floor_from = self.last_block_bottom() + 2.0;
+        self.ink_room_after(self.last_block_bottom())
+    }
+
+    fn ink_room_after(&self, bottom: f32) -> f32 {
+        let floor_from = bottom + 2.0;
         let mut floor = None::<f32>;
         let strokes = self
             .nb
@@ -1637,7 +1644,7 @@ impl Pad {
             }
         }
         // Natural composer top = last bottom + gap; with a spacer there are two gaps.
-        floor.map_or(0.0, |f| (f + 28.0 - self.last_block_bottom() - 2.0 * BLOCK_GAP).max(0.0))
+        floor.map_or(0.0, |f| (f + 28.0 - bottom - 2.0 * BLOCK_GAP).max(0.0))
     }
 
     fn content_bottom(&self) -> f32 {
@@ -1878,7 +1885,7 @@ impl Pad {
             Ok(session) => {
                 self.dictation = Some(session);
                 self.voice = Voice::Recording(Instant::now());
-                self.toast("Listening… mark and comment as you talk; tap the button to stop");
+                self.toast("Listening… mark and comment as you talk");
             }
             Err(e) => self.toast(e),
         }
@@ -1953,8 +1960,8 @@ impl Pad {
         self.nb.draft = draft;
         self.thread = None;
         self.focus_side(false);
-        self.follow = true;
-        self.scroll_target = Some(f32::MAX);
+        // Wait for the transcript to wrap before checking the new cursor position.
+        self.reveal_transcript = true;
         self.touch();
     }
 
@@ -4213,9 +4220,13 @@ impl Pad {
             doc.seen_ink.clear();
             doc.sent_ink = None;
         }
-        self.scroll = 0.0;
+        *self.measured.borrow_mut() = Measured::default();
+        self.reveal_transcript = false;
+        self.opening_notebook = true;
+        self.momentum = 0.0;
+        self.pad_last = None;
+        self.scroll_target = None;
         self.follow = true;
-        self.scroll_target = Some(f32::MAX);
         self.save();
         self.toast(toast);
     }
@@ -4948,6 +4959,17 @@ fn editor_layout(window: &mut Window, editor: &Editor, width: f32) -> (Vec<(usiz
         line_xs.push(xs);
     }
     (rows, line_xs)
+}
+
+/// Keep the page still if the last dictated line is already visible.
+fn transcript_scroll_target(scroll: f32, height: f32, y: f32) -> Option<f32> {
+    if y < scroll {
+        Some((y - EDITOR_LH).max(0.0))
+    } else if y + EDITOR_LH > scroll + height {
+        Some(y + 2.0 * EDITOR_LH - height)
+    } else {
+        None
+    }
 }
 
 fn cursor_row(rows: &[(usize, usize, usize)], editor: &Editor) -> usize {
@@ -6352,7 +6374,6 @@ impl Pad {
                 if notes > 0 {
                     label.push_str(&format!(" · {notes} note{}", if notes == 1 { "" } else { "s" }));
                 }
-                label.push_str("  tap to stop");
                 (0xd33f3f, Some(label))
             }
             Voice::Transcribing => (p().muted, Some("transcribing…".to_owned())),
@@ -7312,6 +7333,14 @@ impl Pad {
         let (rows, line_xs) = editor_layout(window, &self.editor, COL_W - EDITOR_GUTTER);
         self.rows = rows;
         self.line_xs = line_xs;
+        if std::mem::take(&mut self.reveal_transcript) {
+            if let Some(top) = self.composer_top() {
+                let y = top + self.cursor_vrow() as f32 * EDITOR_LH;
+                if let Some(target) = transcript_scroll_target(self.scroll, self.vh(), y) {
+                    self.scroll_target = Some(target);
+                }
+            }
+        }
         let show = self.window_active && !self.side_focused() && self.thread.is_none() && self.comment.is_none() && self.term_focus.is_none();
         let placeholder = if self.nb.blocks.is_empty() { "Think out loud. Draw anywhere." } else { "" };
         let text = editor_view(&self.editor, &self.rows, &self.line_xs, show, placeholder);
@@ -7344,9 +7373,30 @@ impl Pad {
     }
 }
 
+fn notebook_column() -> gpui::Div {
+    div()
+        .font_family(sans())
+        .w(zp(COL_W))
+        .flex()
+        .flex_col()
+        .gap(zp(BLOCK_GAP))
+        .pt(zp(COLUMN_TOP))
+}
+
+fn opening_scroll(bottom: f32, ink_room: f32, height: f32) -> f32 {
+    let top = bottom + BLOCK_GAP + if ink_room > 0.0 { ink_room + BLOCK_GAP } else { 0.0 };
+    (top + 260.0 - height).max(0.0)
+}
+
 impl Render for Pad {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
+        // Settle the side panel before measuring. Its width affects text wrapping.
+        if self.opening_notebook {
+            if let Some(side) = self.side.as_mut() {
+                side.from = if side.open { 1.0 } else { 0.0 };
+            }
+        }
         self.window_w = f32::from(size.width);
         self.viewport = ((self.window_w - self.side_width()).max(1.0), f32::from(size.height));
         // A narrow window shows the whole notebook smaller instead of cropping it,
@@ -7374,7 +7424,6 @@ impl Render for Pad {
             self.scroll = self.scroll.clamp(0.0, self.max_scroll().max(self.scroll));
         }
         let (w, h) = self.viewport;
-        let scroll = self.scroll;
         let z = self.zoom;
         let col_left = w / 2.0 - COL_W * z / 2.0;
         let layout = self.layout();
@@ -7407,6 +7456,27 @@ impl Render for Pad {
             m.layouts.clear();
             m.comment = None;
         }
+        // Measure the incoming conversation before its first paint. The outgoing
+        // notebook's positions and scroll animations must never drive this one.
+        let room = if std::mem::take(&mut self.opening_notebook) {
+            let bottom = if self.nb.blocks.is_empty() {
+                COLUMN_TOP - BLOCK_GAP
+            } else {
+                let mut blocks = notebook_column()
+                    .children(self.nb.blocks.iter().enumerate().map(|(i, b)| {
+                        div().relative().child(self.render_block(i, b))
+                    }))
+                    .into_any_element();
+                let space = gpui::size(gpui::AvailableSpace::Definite(zp(COL_W)), gpui::AvailableSpace::MaxContent);
+                f32::from(blocks.layout_as_root(space, window, cx).height) / z
+            };
+            let room = self.ink_room_after(bottom);
+            self.scroll = opening_scroll(bottom, room, self.vh());
+            room
+        } else {
+            self.ink_room()
+        };
+        let scroll = self.scroll;
         let mut root = div()
             .id("notebook")
             .relative()
@@ -7519,15 +7589,7 @@ impl Render for Pad {
         }
 
         // ---- the document column (scrolls)
-        let mut column = div()
-            .absolute()
-            .left(px(col_left))
-            .top(px(-scroll * z))
-            .w(zp(COL_W))
-            .flex()
-            .flex_col()
-            .gap(zp(BLOCK_GAP))
-            .pt(zp(COLUMN_TOP));
+        let mut column = notebook_column().absolute().left(px(col_left)).top(px(-scroll * z));
         for (i, block) in self.nb.blocks.iter().enumerate() {
             let m = self.measured.clone();
             column = column.child(
@@ -7542,7 +7604,6 @@ impl Render for Pad {
                     })),
             );
         }
-        let room = self.ink_room();
         if room > 0.0 {
             column = column.child(div().h(zp(room)));
         }
@@ -8018,6 +8079,25 @@ mod tests {
         assert_eq!(last_char("héllo"), 5);
         assert_eq!(next_char("héllo", 1), 3);
         assert_eq!(prev_char("héllo", 3), 1);
+    }
+
+    #[test]
+    fn notebook_opens_at_the_composer_with_space_for_handwriting() {
+        assert_eq!(opening_scroll(COLUMN_TOP - BLOCK_GAP, 0.0, 800.0), 0.0);
+        assert_eq!(opening_scroll(4500.0, 0.0, 800.0), 4500.0 + BLOCK_GAP - 540.0);
+        assert_eq!(opening_scroll(4500.0, 100.0, 800.0), 4600.0 + 2.0 * BLOCK_GAP - 540.0);
+    }
+
+    #[test]
+    fn dictation_preserves_visible_lines_and_reveals_wrapped_overflow() {
+        let scroll = 1000.0;
+        let height = 750.0;
+        for y in [scroll, scroll + 150.0, scroll + height - EDITOR_LH] {
+            assert_eq!(transcript_scroll_target(scroll, height, y), None);
+        }
+        let below = scroll + height;
+        assert_eq!(transcript_scroll_target(scroll, height, below), Some(scroll + 2.0 * EDITOR_LH));
+        assert_eq!(transcript_scroll_target(scroll, height, 0.0), Some(0.0));
     }
 
     #[test]
