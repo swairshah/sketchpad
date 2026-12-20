@@ -67,6 +67,9 @@ pub struct Editor {
     pub code: bool,
     /// The last search, and whether it went backwards (`?`).
     pub search: Option<(String, bool)>,
+    /// Tab completion going on in the `:` line, and where relative paths in it start (None: the working directory).
+    pub completion: Option<crate::complete::Cycle>,
+    pub dir: Option<std::path::PathBuf>,
     count: String,
     pending: Option<char>,
     pending_count: usize,
@@ -114,6 +117,8 @@ impl Editor {
             indent_unit: "    ".to_owned(),
             code: false,
             search: None,
+            completion: None,
+            dir: None,
             count: String::new(),
             pending: None,
             pending_count: 1,
@@ -701,6 +706,15 @@ impl Editor {
     }
 
     fn command_key(&mut self, key: &Key) -> Outcome {
+        if key.key == "tab" {
+            if self.prompt == ':' {
+                let cmds = if self.code { crate::complete::CODE } else { crate::complete::NOTEBOOK };
+                let dir = self.dir.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                crate::complete::tab(&mut self.command, &mut self.completion, cmds, &dir, key.shift);
+            }
+            return Outcome::None;
+        }
+        self.completion = None;
         match key.key.as_str() {
             "escape" => {
                 self.command.clear();
@@ -1213,6 +1227,27 @@ mod tests {
         assert_eq!(e.text(), "yo theryo\nyo theryo");
         keys(&mut e, "ggVjd");
         assert_eq!(e.text(), "");
+    }
+
+    #[test]
+    fn tab_completes_the_command_line() {
+        let mut e = Editor::new();
+        keys(&mut e, "x\x1b:li");
+        let tab = |shift| Key { key: "tab".into(), shift, ..Default::default() };
+        e.handle(&tab(false));
+        assert_eq!(e.command, "light");
+        e.handle(&tab(false));
+        assert_eq!(e.command, "list");
+        e.handle(&tab(true));
+        assert_eq!(e.command, "light");
+        // typing ends the cycle; tab starts again from what is there
+        for _ in 0..5 {
+            e.handle(&Key { key: "backspace".into(), ..Default::default() });
+        }
+        keys(&mut e, "bo");
+        e.handle(&tab(false));
+        assert_eq!(e.command, "book ");
+        assert!(e.completion.is_none());
     }
 
     #[test]

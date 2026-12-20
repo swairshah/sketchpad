@@ -278,8 +278,9 @@ struct InkGroup {
 struct Side {
     /// Keys go to the panel rather than the notebook.
     focused: bool,
-    /// The `:` line being typed in the panel.
+    /// The `:` line being typed in the panel, and its tab completion.
     command: Option<String>,
+    completion: Option<crate::complete::Cycle>,
     /// The slide: how far out it was (0 closed .. 1 open) when it last turned, and when.
     from: f32,
     since: Instant,
@@ -808,7 +809,7 @@ impl Pad {
     // ------------------------------------------------------------- side panel
 
     fn open_side(&mut self, focus: bool) {
-        let side = self.side.get_or_insert_with(|| Side { focused: false, command: None, from: 0.0, since: Instant::now(), open: true });
+        let side = self.side.get_or_insert_with(|| Side { focused: false, command: None, completion: None, from: 0.0, since: Instant::now(), open: true });
         side.turn(true);
         side.focused |= focus;
     }
@@ -983,6 +984,13 @@ impl Pad {
             }
             return;
         };
+        if key.key == "tab" {
+            let dir = std::env::current_dir().unwrap_or_default();
+            crate::complete::tab(&mut cmd, &mut side.completion, crate::complete::SIDE, &dir, key.shift);
+            side.command = Some(cmd);
+            return;
+        }
+        side.completion = None;
         match key.key.as_str() {
             "escape" => {}
             "backspace" => {
@@ -1278,6 +1286,7 @@ impl Pad {
             self.nb.code_files.push(old.saved(false));
         }
         self.nb.code_files.retain(|s| s.path != doc.path);
+        doc.editor.dir = doc.path.parent().map(PathBuf::from);
         self.code_pen = false;
         self.code = Some(doc);
         self.touch();
@@ -1445,7 +1454,12 @@ impl Pad {
             "noh" | "nohlsearch" => {}
             "list" | "notebooks" | "ls" | "nb" | "buffers" => self.toggle_notebooks(),
             "new" | "enew" => self.switch_notebook(None),
-            other => self.toast(format!("Not a code command: :{other}  (try :w :q :e <file> :<line> :inkclear)")),
+            "book" => {
+                if let Err(e) = self.open_book((!arg.is_empty()).then_some(arg), true) {
+                    self.toast(e);
+                }
+            }
+            other => self.toast(format!("Not a code command: :{other}  (tab completes; try :w :q :e <file> :<line> :book)")),
         }
     }
 
@@ -4076,7 +4090,17 @@ impl Pad {
                 self.toast(if self.finger_draw { "Fingers draw too" } else { "Only the pen draws; fingers scroll" });
             }
             "light" => self.set_dark(false),
-            other => self.toast(format!("Not a command: :{other}  (try :w :q :new :list :auto :stop :inkclear :config :side :code :progress)")),
+            "book" | "read" => {
+                if let Err(e) = self.open_book(None, true) {
+                    self.toast(e);
+                }
+            }
+            c if c.starts_with("book ") || c.starts_with("read ") => {
+                if let Err(e) = self.open_book(Some(&c[5..]), true) {
+                    self.toast(e);
+                }
+            }
+            other => self.toast(format!("Not a command: :{other}  (tab completes; try :w :q :new :list :book :code :config)")),
         }
     }
 
@@ -4878,6 +4902,34 @@ fn save_setting(key: &str, value: Value) {
     s[key] = value;
     let _ = std::fs::create_dir_all(notebook::data_dir());
     let _ = std::fs::write(settings_path(), s.to_string());
+}
+
+/// The choices tab goes through on a `:` line, the one in it marked (a few either side of it).
+fn completions(cycle: Option<&crate::complete::Cycle>) -> Option<gpui::Div> {
+    let c = cycle?;
+    let labels = c.labels();
+    let from = c.at.saturating_sub(3);
+    let shown = labels.iter().enumerate().skip(from).take(8);
+    let mut row = div().flex().items_center().min_w_0().overflow_hidden().gap(px(4.0)).font_family(mono()).text_size(px(11.0));
+    if from > 0 {
+        row = row.child(div().text_color(rgb(p().faint)).child("…"));
+    }
+    for (i, l) in shown {
+        let on = i == c.at;
+        row = row.child(
+            div()
+                .flex_none()
+                .px(px(5.0))
+                .rounded(px(4.0))
+                .when(on, |d| d.bg(rgb(p().sunken)))
+                .text_color(rgb(if on { p().ink } else { p().muted }))
+                .child(l.clone()),
+        );
+    }
+    if from + 8 < labels.len() {
+        row = row.child(div().text_color(rgb(p().faint)).child(format!("+{}", labels.len() - from - 8)));
+    }
+    Some(row)
 }
 
 fn abs(rect: Rect) -> gpui::Div {
@@ -5977,7 +6029,13 @@ impl Pad {
                     .pr(px(40.0 + switch.as_ref().map_or(0.0, |(r, ..)| r.w + 6.0)))
                     .child(div().min_w_0().truncate().font_family(serif()).text_size(px(13.5)).text_color(rgb(p().ink)).child(b.title.clone()));
                 let left = match &side.command {
-                    Some(cmd) => mono_small(p().ink).child(format!(":{cmd}▏")),
+                    Some(cmd) => div()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .gap(px(10.0))
+                        .child(mono_small(p().ink).flex_none().child(format!(":{cmd}▏")))
+                        .when_some(completions(side.completion.as_ref()), |d, c| d.child(c)),
                     None if focused => mono_small(p().faint).child("j/k scroll · n/p page · :N go to · pen highlights"),
                     None => mono_small(p().faint).child("ctrl+w focus · pen highlights"),
                 };
@@ -6009,7 +6067,13 @@ impl Pad {
                     .child(div().flex_1())
                     .child(div().flex_none().text_size(px(11.0)).text_color(rgb(p().muted)).child(doc.syntax.clone()));
                 let left = match e.mode {
-                    Mode::Command => mono_small(p().ink).child(format!("{}{}▏", e.prompt, e.command)),
+                    Mode::Command => div()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .gap(px(10.0))
+                        .child(mono_small(p().ink).flex_none().child(format!("{}{}▏", e.prompt, e.command)))
+                        .when_some(completions(e.completion.as_ref()), |d, c| d.child(c)),
                     mode => mono_small(if mode == Mode::Insert { p().terra } else { p().muted }).child(format!("{}  {}", mode.label(), e.pending_keys())),
                 };
                 let foot = div()
@@ -6028,7 +6092,13 @@ impl Pad {
             }
             _ => {
                 let foot = match &side.command {
-                    Some(cmd) => mono_small(p().ink).child(format!(":{cmd}▏")),
+                    Some(cmd) => div()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .gap(px(10.0))
+                        .child(mono_small(p().ink).flex_none().child(format!(":{cmd}▏")))
+                        .when_some(completions(side.completion.as_ref()), |d, c| d.child(c)),
                     None if focused => mono_small(p().faint).child(":q close · ctrl+w notebook"),
                     None => mono_small(p().faint).child("ctrl+w focus"),
                 };
@@ -7822,7 +7892,13 @@ impl Render for Pad {
         {
             let mode = self.editor.mode;
             let left = if mode == Mode::Command {
-                div().text_color(rgb(p().ink)).text_size(px(12.5)).child(format!(":{}▏", self.editor.command))
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .gap(px(12.0))
+                    .child(div().flex_none().text_color(rgb(p().ink)).text_size(px(12.5)).child(format!(":{}▏", self.editor.command)))
+                    .when_some(completions(self.editor.completion.as_ref()), |d, c| d.child(c))
             } else {
                 div().text_color(rgb(p().muted)).child(self.editor.pending_keys())
             };

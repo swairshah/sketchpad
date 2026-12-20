@@ -2,6 +2,7 @@ mod app;
 mod book;
 mod bridge;
 mod code;
+mod complete;
 mod cli;
 mod diff;
 mod dictation;
