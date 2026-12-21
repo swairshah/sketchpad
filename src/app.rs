@@ -8146,6 +8146,11 @@ impl Render for Pad {
                 .or(self.pen_hover)
                 .filter(|(x, _)| *x > w - 46.0)
                 .and_then(|(x, y)| self.rail_hit(x, y));
+            // Faint over the text, so it doesn't compete with it; clear while the mouse or pen is near that edge.
+            let near = self
+                .mouse
+                .or(self.pen_hover)
+                .is_some_and(|(x, y)| x > w - 90.0 && x <= w && y < h - STATUS_H);
             let mut tip = None;
             for (y, block, recap) in &rail {
                 let is_hover = hover == Some(Action::Jump(*block));
@@ -8157,11 +8162,14 @@ impl Render for Pad {
                     Kind::Milestone => p().terra,
                 };
                 let highlight = recap.kind != Kind::Summary;
-                let (wdt, color) = match (highlight, selected) {
-                    (true, true) => (24.0, tint(accent, 0xff)),
-                    (true, false) => (18.0, tint(accent, 0xb8)),
-                    (false, true) => (18.0, tint(p().ink_dark, 0xcc)),
-                    (false, false) => (12.0, tint(p().ink_dark, 0x55)),
+                let (wdt, color) = match (near, highlight, selected) {
+                    (true, true, true) => (24.0, tint(accent, 0xff)),
+                    (true, true, false) => (18.0, tint(accent, 0xb8)),
+                    (true, false, true) => (18.0, tint(p().ink_dark, 0xcc)),
+                    (true, false, false) => (12.0, tint(p().ink_dark, 0x55)),
+                    (false, true, true) => (14.0, tint(accent, 0x55)),
+                    (false, true, false) => (10.0, tint(accent, 0x2a)),
+                    (false, false, _) => (8.0, tint(p().ink_dark, 0x22)),
                 };
                 root = root.child(
                     div()
