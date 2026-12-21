@@ -433,7 +433,8 @@ pub struct Pad {
     line_xs: Vec<Vec<f32>>,
 
     tray_opened: Option<Instant>,
-    fab: (f32, f32),
+    /// Where the pencil button is, as the send button's place is kept. None: bottom left.
+    fab: Option<SendAt>,
     fab_press: Option<FabPress>,
     /// Where the send button is: a corner spot (it stays in that corner as the notebook's width changes),
     /// or a place given as fractions of the notebook's area. None: its old place, beside the pencil.
@@ -695,10 +696,17 @@ impl Pad {
                 theme::set_family(role, name.to_owned());
             }
         }
-        let fab = settings
-            .get("fab")
-            .and_then(|v| Some((v.get(0)?.as_f64()? as f32, v.get(1)?.as_f64()? as f32)))
-            .unwrap_or((f32::MAX, f32::MAX));
+        let fab = SendAt::from_setting(&settings["fab_at"]).or_else(|| {
+            // Kept in window px before: the corner it was nearest, on a screen of about this size.
+            let v = settings.get("fab")?;
+            let (x, y) = (v.get(0)?.as_f64()? as f32, v.get(1)?.as_f64()? as f32);
+            Some(SendAt::Corner(match (x > 500.0, y > 400.0) {
+                (false, false) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (true, true) => 3,
+            }))
+        });
         let msg_open = false;
 
         let mut pad = Self {
@@ -873,13 +881,28 @@ impl Pad {
     }
 
     /// Drag the send button: its centre from where it was by (dx, dy), pulled onto a corner when near one.
-    fn move_send(&mut self, origin: (f32, f32), dx: f32, dy: f32) {
+    /// A floating button dropped at `p` (window px): pulled onto a corner near one, else kept as fractions
+    /// of the notebook's area, so it keeps its place as the side panel opens and shuts.
+    fn place(&self, p: (f32, f32)) -> SendAt {
         let (w, h) = self.float_area();
-        let (p, corner) = ui::gravity((origin.0 + dx, origin.1 + dy), w, h);
-        self.send_at = Some(match corner {
+        let (p, corner) = ui::gravity(p, w, h);
+        match corner {
             Some(i) => SendAt::Corner(i),
             None => SendAt::Free(p.0 / w.max(1.0), p.1 / h.max(1.0)),
-        });
+        }
+    }
+
+    /// Where a floating button kept as `at` is now (its centre).
+    fn placed(&self, at: SendAt) -> (f32, f32) {
+        let (w, h) = self.float_area();
+        match at {
+            SendAt::Corner(i) => ui::corner_spots(w, h)[i],
+            SendAt::Free(fx, fy) => ui::clamp_fab((fx * w, fy * h), w, h),
+        }
+    }
+
+    fn move_send(&mut self, origin: (f32, f32), dx: f32, dy: f32) {
+        self.send_at = Some(self.place((origin.0 + dx, origin.1 + dy)));
         // a drag, not a press: no tap, no recording
         self.send_press = None;
         self.send_long = false;
@@ -887,7 +910,7 @@ impl Pad {
 
     fn layout(&self) -> Layout {
         let (w, h) = self.viewport;
-        let fab = if self.fab.0 == f32::MAX { (52.0, h - STATUS_H - 52.0) } else { self.fab };
+        let fab = self.fab.map_or((52.0, h - STATUS_H - 52.0), |at| self.placed(at));
         Layout::new(w, h - STATUS_H, fab, self.tray_opened.is_some())
     }
 
@@ -2133,8 +2156,8 @@ impl Pad {
             p.moved = true;
         }
         if p.moved {
-            let (w, h) = self.viewport;
-            self.fab = ui::gravity((p.fab.0 + dx, p.fab.1 + dy), w, h).0;
+            let to = (p.fab.0 + dx, p.fab.1 + dy);
+            self.fab = Some(self.place(to));
         }
         true
     }
@@ -2147,7 +2170,7 @@ impl Pad {
         }
         if let Some(p) = self.fab_press.take() {
             if p.moved {
-                save_setting("fab", json!([self.fab.0, self.fab.1]));
+                save_setting("fab_at", self.fab.map_or(Value::Null, SendAt::setting));
             } else {
                 self.toggle_tray();
             }
@@ -3620,7 +3643,7 @@ impl Pad {
             }
             if g.fab.is_some() {
                 if g.moved > 8.0 {
-                    save_setting("fab", json!([self.fab.0, self.fab.1]));
+                    save_setting("fab_at", self.fab.map_or(Value::Null, SendAt::setting));
                 } else {
                     self.toggle_tray();
                 }
@@ -3679,7 +3702,7 @@ impl Pad {
         if let Some(fab) = g.fab {
             if g.moved > 8.0 {
                 let (sx, sy) = g.start_pos;
-                self.fab = ui::gravity((fab.0 + c.0 - sx, fab.1 + c.1 - sy), w, h).0;
+                self.fab = Some(self.place((fab.0 + c.0 - sx, fab.1 + c.1 - sy)));
             }
             return true;
         }
