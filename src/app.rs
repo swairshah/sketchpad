@@ -229,6 +229,30 @@ struct FabPress {
     moved: bool,
 }
 
+/// Where the send button was put.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SendAt {
+    Corner(usize),
+    Free(f32, f32),
+}
+
+impl SendAt {
+    fn from_setting(v: &Value) -> Option<SendAt> {
+        if let Some(i) = v.get("corner").and_then(Value::as_u64).filter(|&i| i < 4) {
+            return Some(SendAt::Corner(i as usize));
+        }
+        let a = v.as_array()?;
+        Some(SendAt::Free(a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32))
+    }
+
+    fn setting(self) -> Value {
+        match self {
+            SendAt::Corner(i) => json!({"corner": i}),
+            SendAt::Free(x, y) => json!([x, y]),
+        }
+    }
+}
+
 struct Gesture {
     start: Instant,
     start_pos: (f32, f32),
@@ -236,6 +260,8 @@ struct Gesture {
     max_contacts: usize,
     moved: f32,
     fab: Option<(f32, f32)>,
+    /// Started on the send button (its centre then): a drag moves it.
+    send: Option<(f32, f32)>,
     /// A finger drawing (one contact that started on paper).
     inking: bool,
     contacts: usize,
@@ -399,6 +425,11 @@ pub struct Pad {
     tray_opened: Option<Instant>,
     fab: (f32, f32),
     fab_press: Option<FabPress>,
+    /// Where the send button is: a corner spot (it stays in that corner as the notebook's width changes),
+    /// or a place given as fractions of the notebook's area. None: its old place, beside the pencil.
+    send_at: Option<SendAt>,
+    /// The pen or mouse dragging the send button: where it came down, the button's centre then, and whether it has moved.
+    send_drag: Option<((f32, f32), (f32, f32), bool)>,
     mouse: Option<(f32, f32)>,
     pen_hover: Option<(f32, f32)>,
     pen_in_range: bool,
@@ -688,6 +719,8 @@ impl Pad {
             tray_opened: None,
             fab,
             fab_press: None,
+            send_at: SendAt::from_setting(&settings["send"]),
+            send_drag: None,
             mouse: None,
             pen_hover: None,
             pen_in_range: false,
@@ -797,6 +830,39 @@ impl Pad {
 
     fn tray_progress(&self) -> f32 {
         self.tray_opened.map_or(0.0, |at| (at.elapsed().as_secs_f32() / 0.34).min(1.0))
+    }
+
+    /// The notebook's area the floating buttons move in (above the status line).
+    fn float_area(&self) -> (f32, f32) {
+        (self.viewport.0, self.viewport.1 - STATUS_H)
+    }
+
+    /// The send button's centre in the window.
+    fn send_center(&self) -> (f32, f32) {
+        let (w, h) = self.float_area();
+        match self.send_at {
+            Some(SendAt::Corner(i)) => ui::corner_spots(w, h)[i],
+            Some(SendAt::Free(fx, fy)) => ui::clamp_fab((fx * w, fy * h), w, h),
+            None => {
+                // Level with the floating pencil button (where it rests by default if it was dragged up top).
+                let fab = self.layout().fab;
+                let cy = if fab.y + fab.h / 2.0 > self.viewport.1 / 2.0 { fab.y + fab.h / 2.0 } else { self.viewport.1 - STATUS_H - 52.0 };
+                (w - 70.0 - ui::FAB / 2.0, cy)
+            }
+        }
+    }
+
+    /// Drag the send button: its centre from where it was by (dx, dy), pulled onto a corner when near one.
+    fn move_send(&mut self, origin: (f32, f32), dx: f32, dy: f32) {
+        let (w, h) = self.float_area();
+        let (p, corner) = ui::gravity((origin.0 + dx, origin.1 + dy), w, h);
+        self.send_at = Some(match corner {
+            Some(i) => SendAt::Corner(i),
+            None => SendAt::Free(p.0 / w.max(1.0), p.1 / h.max(1.0)),
+        });
+        // a drag, not a press: no tap, no recording
+        self.send_press = None;
+        self.send_long = false;
     }
 
     fn layout(&self) -> Layout {
@@ -1963,6 +2029,7 @@ impl Pad {
             Action::SendButton => {
                 self.send_press = Some(Instant::now());
                 self.send_long = false;
+                self.send_drag = Some((at, self.send_center(), false));
             }
             Action::ToggleTray => {
                 let fab = self.layout().fab;
@@ -1977,6 +2044,14 @@ impl Pad {
     }
 
     fn drag(&mut self, at: (f32, f32)) -> bool {
+        if let Some((start, origin, moved)) = self.send_drag {
+            let (dx, dy) = (at.0 - start.0, at.1 - start.1);
+            if moved || dx.hypot(dy) > 10.0 {
+                self.send_drag = Some((start, origin, true));
+                self.move_send(origin, dx, dy);
+            }
+            return true;
+        }
         let Some(p) = self.fab_press.as_mut() else { return false };
         let (dx, dy) = (at.0 - p.start.0, at.1 - p.start.1);
         if dx.hypot(dy) > 6.0 {
@@ -1984,12 +2059,17 @@ impl Pad {
         }
         if p.moved {
             let (w, h) = self.viewport;
-            self.fab = ui::clamp_fab((p.fab.0 + dx, p.fab.1 + dy), w, h);
+            self.fab = ui::gravity((p.fab.0 + dx, p.fab.1 + dy), w, h).0;
         }
         true
     }
 
     fn release(&mut self) {
+        if let Some((.., true)) = self.send_drag.take() {
+            if let Some(at) = self.send_at {
+                save_setting("send", at.setting());
+            }
+        }
         if let Some(p) = self.fab_press.take() {
             if p.moved {
                 save_setting("fab", json!([self.fab.0, self.fab.1]));
@@ -3387,6 +3467,7 @@ impl Pad {
                     max_contacts: n,
                     moved: 0.0,
                     fab: on_fab.then_some((fab.x + fab.w / 2.0, fab.y + fab.h / 2.0)),
+                    send: (n == 1 && self.hit(first.0, first.1) == Some(Action::SendButton)).then(|| self.send_center()),
                     inking,
                     on_chrome,
                     contacts: n,
@@ -3420,6 +3501,12 @@ impl Pad {
             let speed = self.motion.touch_release(at);
             if (g.max_contacts >= 2 || !self.finger_draw) && speed != 0.0 {
                 self.momentum = speed / self.zoom;
+                return true;
+            }
+            if g.send.is_some() && g.moved > 10.0 {
+                if let Some(at) = self.send_at {
+                    save_setting("send", at.setting());
+                }
                 return true;
             }
             if g.fab.is_some() {
@@ -3464,7 +3551,7 @@ impl Pad {
         g.max_contacts = g.max_contacts.max(n);
         g.moved = g.moved.max((c.0 - g.start_pos.0).hypot(c.1 - g.start_pos.1));
         // Adding or lifting a finger shifts the centroid without moving the paper.
-        if n != g.contacts && g.fab.is_none() {
+        if n != g.contacts && g.fab.is_none() && g.send.is_none() {
             if n > g.contacts {
                 self.motion.start(at);
             }
@@ -3483,8 +3570,13 @@ impl Pad {
         if let Some(fab) = g.fab {
             if g.moved > 8.0 {
                 let (sx, sy) = g.start_pos;
-                self.fab = ui::clamp_fab((fab.0 + c.0 - sx, fab.1 + c.1 - sy), w, h);
+                self.fab = ui::gravity((fab.0 + c.0 - sx, fab.1 + c.1 - sy), w, h).0;
             }
+            return true;
+        }
+        if let Some(origin) = g.send.filter(|_| g.moved > 10.0) {
+            let (sx, sy) = g.start_pos;
+            self.move_send(origin, c.0 - sx, c.1 - sy);
             return true;
         }
         // Two fingers scroll; one does too when only the pen draws.
@@ -6640,20 +6732,23 @@ impl Pad {
             .opacity(if ready { 1.0 } else { 0.76 })
             .into_any_element(),
         };
-        let right = 70.0;
-        // Level with the floating pencil button (where it rests by default if it was dragged up top).
-        let fab = self.layout().fab;
-        let cy = if fab.y + fab.h / 2.0 > h / 2.0 { fab.y + fab.h / 2.0 } else { h - STATUS_H - 52.0 };
+        let (cx_, cy) = self.send_center();
+        let _ = h;
+        // The recording's label sits on the side of the button with more room.
+        let label_left = cx_ > w / 2.0;
         let mut el = div()
             .absolute()
-            .left(px(0.0))
             .top(px(cy - SIZE / 2.0))
-            .w(px(w - right))
             .h(px(SIZE))
             .flex()
             .items_center()
-            .justify_end()
             .gap(px(10.0));
+        // (the parent is the whole window, wider than the notebook when the side panel is out: placed from the left)
+        el = if label_left {
+            el.left(px(0.0)).w(px(cx_ + SIZE / 2.0)).justify_end().flex_row()
+        } else {
+            el.left(px(cx_ - SIZE / 2.0)).flex_row_reverse().justify_end()
+        };
         if let Some(label) = label {
             el = el.child(
                 div()

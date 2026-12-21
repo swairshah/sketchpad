@@ -262,6 +262,33 @@ impl Layout {
     }
 }
 
+/// How close (px) a dragged floating button must come to a corner spot to be pulled onto it.
+pub const SNAP: f32 = 46.0;
+
+/// The corner spots the floating buttons settle into (centres), clear of the notebooks button (top
+/// left) and the status line: top left, top right, bottom left, bottom right of a `width`×`height` area.
+pub fn corner_spots(width: f32, height: f32) -> [(f32, f32); 4] {
+    let (l, r) = (FAB / 2.0 + 22.0, (width - FAB / 2.0 - 22.0).max(FAB));
+    let (t, b) = (FAB / 2.0 + 62.0, (height - FAB / 2.0 - 18.0).max(FAB));
+    [(l, t), (r, t), (l, b), (r, b)]
+}
+
+/// A floating button's centre as it is dragged: kept in the area, and pulled onto a corner spot when it
+/// comes near one (anywhere else it stays where it is put). Returns the spot it took, if any.
+pub fn gravity(p: (f32, f32), width: f32, height: f32) -> ((f32, f32), Option<usize>) {
+    let p = clamp_fab(p, width, height);
+    let near = corner_spots(width, height)
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| (i, s, (s.0 - p.0).hypot(s.1 - p.1)))
+        .filter(|&(_, _, d)| d < SNAP)
+        .min_by(|a, b| a.2.total_cmp(&b.2));
+    match near {
+        Some((i, s, _)) => (s, Some(i)),
+        None => (p, None),
+    }
+}
+
 pub fn clamp_fab(fab: (f32, f32), width: f32, height: f32) -> (f32, f32) {
     (
         fab.0.clamp(FAB / 2.0 + 8.0, (width - FAB / 2.0 - 8.0).max(FAB)),
@@ -554,4 +581,23 @@ pub fn paint_keyboard(window: &mut Window, bounds: Bounds<Pixels>) {
         }
     }
     rrect(window, cx - 6.0, b - 4.5, 12.0, 2.2, 1.0, crate::theme::pal().icon);
+}
+
+#[cfg(test)]
+mod gravity_tests {
+    use super::*;
+
+    #[test]
+    fn near_a_corner_it_snaps_elsewhere_it_stays() {
+        let (w, h) = (900.0, 700.0);
+        let spots = corner_spots(w, h);
+        // a little off the bottom-right spot: pulled onto it
+        assert_eq!(gravity((spots[3].0 - 20.0, spots[3].1 - 25.0), w, h), (spots[3], Some(3)));
+        // the middle of the page: left where it is
+        assert_eq!(gravity((450.0, 350.0), w, h), ((450.0, 350.0), None));
+        // dragged off the left edge beside the top spot: kept in the window, and pulled onto it
+        assert_eq!(gravity((-50.0, 80.0), w, h), (spots[0], Some(0)));
+        // the very corner is the notebooks button's: too far from the top-left spot (below it) to snap
+        assert_eq!(gravity((-50.0, -50.0), w, h).1, None);
+    }
 }
