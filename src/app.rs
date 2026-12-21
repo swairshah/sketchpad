@@ -3509,6 +3509,20 @@ impl Pad {
             cx.notify();
             return;
         }
+        // alt+[ / alt+]: the notebook (left) / the side panel (right), in any mode; ] brings the panel out if it is away.
+        if m.alt && !m.control && (ks.key == "[" || ks.key == "]") {
+            if ks.key == "[" {
+                self.focus_side(false);
+            } else if self.side_open() {
+                self.focus_side(true);
+            } else if self.code.is_some() || self.book.is_some() || self.nb.skills.is_some() {
+                self.open_side(true);
+            } else {
+                self.toast("Nothing in the side panel yet (:book, :code)");
+            }
+            cx.notify();
+            return;
+        }
         // ctrl+w steps between the notebook and the side panel (in insert mode it still deletes a word).
         let typing = self.editor.mode == Mode::Insert || self.term_focus.is_some() || self.comment.is_some();
         if m.control && ks.key == "w" && self.side_open() && (self.side_focused() || !typing) {
@@ -6139,7 +6153,7 @@ impl Pad {
                         .child(mono_small(p().ink).flex_none().child(format!(":{cmd}▏")))
                         .when_some(completions(side.completion.as_ref()), |d, c| d.child(c)),
                     None if focused => mono_small(p().faint).child("j/k scroll · n/p page · :N go to · pen highlights"),
-                    None => mono_small(p().faint).child("ctrl+w focus · pen highlights"),
+                    None => mono_small(p().faint).child("alt+] focus · pen highlights"),
                 };
                 let foot = div()
                     .flex()
@@ -6188,7 +6202,7 @@ impl Pad {
                         "Ln {}, Col {}   {}",
                         e.row + 1,
                         e.col + 1,
-                        if focused { "ctrl+l ask about this · ctrl+w notebook" } else { "ctrl+w edit" }
+                        if focused { "ctrl+l ask about this · alt+[ notebook" } else { "alt+] edit" }
                     )));
                 (head.into_any_element(), self.render_code(doc, g, focused, cx), foot.into_any_element())
             }
@@ -6201,8 +6215,8 @@ impl Pad {
                         .gap(px(10.0))
                         .child(mono_small(p().ink).flex_none().child(format!(":{cmd}▏")))
                         .when_some(completions(side.completion.as_ref()), |d, c| d.child(c)),
-                    None if focused => mono_small(p().faint).child(":q close · ctrl+w notebook"),
-                    None => mono_small(p().faint).child("ctrl+w focus"),
+                    None if focused => mono_small(p().faint).child(":q close · alt+[ notebook"),
+                    None => mono_small(p().faint).child("alt+] focus"),
                 };
                 let head = div().font_family(mono()).text_size(px(10.5)).text_color(rgb(p().muted));
                 match self.nb.skills.as_ref() {
