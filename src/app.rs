@@ -254,6 +254,15 @@ impl SendAt {
     }
 }
 
+/// `/` in the notebook: the query, its matches (over the thread's anchors), the one shown, and where the
+/// thread was when it opened (Esc goes back there).
+struct Search {
+    query: String,
+    hits: Vec<crate::search::Hit>,
+    sel: usize,
+    origin: (Option<Anchor>, usize, Option<(Anchor, usize)>, bool, f32, Mode),
+}
+
 struct Gesture {
     start: Instant,
     start_pos: (f32, f32),
@@ -457,6 +466,10 @@ pub struct Pad {
     /// After a text size change, for a few frames while the layout settles: the block that was mid-screen,
     /// how far into it (past 1: screen px below it), the screen y it was at, and frames left.
     keep_view: Option<(usize, f32, f32, u8)>,
+    /// `/`: searching the conversation.
+    search: Option<Search>,
+    /// The last search Enter kept, for n / N in the thread.
+    last_search: Option<String>,
     pen_new_ink: bool,
     pen_lift_at: Option<Instant>,
     last_jev: Option<Instant>,
@@ -757,6 +770,8 @@ impl Pad {
             jev_pending: None,
             timeline_pending: None,
             keep_view: None,
+            search: None,
+            last_search: None,
             pen_new_ink: false,
             pen_lift_at: None,
             last_jev: None,
@@ -3696,6 +3711,11 @@ impl Pad {
             cx.notify();
             return;
         }
+        if self.search.is_some() {
+            self.search_key(&key);
+            cx.notify();
+            return;
+        }
         if m.control && ks.key == "`" {
             self.toggle_terminal();
             cx.notify();
@@ -3886,6 +3906,8 @@ impl Pad {
                         self.toast("Copied");
                     }
                     "escape" => self.sel_from = None,
+                    "/" => self.open_search(),
+                    "n" | "N" => self.search_again(ch == "n"),
                     "}" | "{" => {
                         let forward = ch == "}";
                         let here = pos.unwrap_or(0);
@@ -3936,6 +3958,11 @@ impl Pad {
 
         // In the composer: k on its first line steps up into the conversation.
         if self.editor.mode == Mode::Normal && !m.control && self.editor.pending_keys().is_empty() {
+            if ch == "/" {
+                self.open_search();
+                cx.notify();
+                return;
+            }
             if matches!(ch.as_str(), "k" | "up") && self.editor.row == 0 {
                 if let Some((a, _)) = self.anchors.last() {
                     self.set_thread(Some(*a));
@@ -4172,6 +4199,233 @@ impl Pad {
             }
             None => false,
         }
+    }
+
+    // ------------------------------------------------------------ search
+
+    fn open_search(&mut self) {
+        let origin = (self.thread, self.caret, self.sel_from, self.sel_lines, self.scroll, self.editor.mode);
+        self.search = Some(Search { query: String::new(), hits: Vec::new(), sel: 0, origin });
+    }
+
+    fn search_hits(&self, query: &str) -> Vec<crate::search::Hit> {
+        let texts: Vec<&str> = self.anchors.iter().map(|(_, t)| t.as_str()).collect();
+        crate::search::find(&texts, query)
+    }
+
+    /// Where the thread cursor is, as (anchor index, offset); past the end when it's in the composer.
+    fn thread_pos(&self, at: Option<Anchor>, caret: usize) -> (usize, usize) {
+        at.and_then(|a| self.anchor_index.get(&a).copied()).map_or((usize::MAX, 0), |i| (i, caret))
+    }
+
+    /// Put the thread cursor on a match, selected, and scroll it to about a third of the way down the screen.
+    fn show_hit(&mut self, h: crate::search::Hit) {
+        let Some((a, text)) = self.anchors.get(h.at).cloned() else { return };
+        self.thread = Some(a);
+        self.follow = false;
+        self.editor.mode = Mode::Normal;
+        self.sel_from = Some((a, h.start));
+        self.sel_lines = false;
+        self.caret = prev_char(&text, h.end);
+        if let Some(r) = self.measured.borrow().anchors.get(&a) {
+            let y = r.y + r.h * h.start as f32 / text.len().max(1) as f32;
+            self.scroll_target = Some((y - self.vh() * 0.35).clamp(0.0, self.max_scroll().max(0.0)));
+        }
+    }
+
+    fn search_update(&mut self) {
+        let Some(s) = self.search.as_ref() else { return };
+        let hits = self.search_hits(&s.query);
+        let (at, caret) = (s.origin.0, s.origin.1);
+        let here = self.thread_pos(at, caret);
+        // The first match from where the cursor was; from the composer, the latest one.
+        let sel = hits.iter().position(|h| (h.at, h.start) >= here).unwrap_or(hits.len().saturating_sub(1));
+        let hit = hits.get(sel).copied();
+        let s = self.search.as_mut().unwrap();
+        s.hits = hits;
+        s.sel = sel;
+        match hit {
+            Some(h) => self.show_hit(h),
+            None => self.restore_search_origin(),
+        }
+    }
+
+    fn restore_search_origin(&mut self) {
+        let Some(s) = self.search.as_ref() else { return };
+        let (thread, caret, sel_from, sel_lines, scroll, mode) = s.origin;
+        self.thread = thread;
+        self.caret = caret;
+        self.sel_from = sel_from;
+        self.sel_lines = sel_lines;
+        self.editor.mode = mode;
+        self.follow = thread.is_none();
+        self.scroll_target = Some(scroll);
+    }
+
+    fn search_key(&mut self, key: &vim::Key) {
+        let Some(s) = self.search.as_mut() else { return };
+        let n = s.hits.len();
+        let step = |s: &mut Search, d: isize| {
+            if n > 0 {
+                s.sel = (s.sel as isize + d).rem_euclid(n as isize) as usize;
+            }
+        };
+        match key.key.as_str() {
+            "escape" => {
+                self.restore_search_origin();
+                self.search = None;
+                return;
+            }
+            "enter" => {
+                if n == 0 {
+                    let q = s.query.clone();
+                    self.restore_search_origin();
+                    if !q.trim().is_empty() {
+                        self.toast(format!("No match for “{q}”"));
+                    }
+                } else {
+                    self.last_search = Some(s.query.clone());
+                }
+                self.search = None;
+                return;
+            }
+            "up" => step(s, -1),
+            "down" => step(s, 1),
+            "tab" => step(s, if key.shift { -1 } else { 1 }),
+            "p" | "k" if key.ctrl => step(s, -1),
+            "n" | "j" if key.ctrl => step(s, 1),
+            "u" if key.ctrl => {
+                s.query.clear();
+                return self.search_update();
+            }
+            "w" if key.ctrl => {
+                let t = s.query.trim_end().len();
+                s.query.truncate(s.query[..t].rfind(' ').map_or(0, |i| i + 1));
+                return self.search_update();
+            }
+            "backspace" => {
+                if s.query.pop().is_none() {
+                    self.restore_search_origin();
+                    self.search = None;
+                    return;
+                }
+                return self.search_update();
+            }
+            _ => {
+                if let Some(c) = key.ch.as_ref().filter(|c| !c.is_empty() && !key.ctrl && !key.alt) {
+                    s.query.push_str(c);
+                    return self.search_update();
+                }
+                return;
+            }
+        }
+        let s = self.search.as_ref().unwrap();
+        if let Some(h) = s.hits.get(s.sel).copied() {
+            self.show_hit(h);
+        }
+    }
+
+    /// n / N in the thread: the next (previous) match of the last search, round the end.
+    fn search_again(&mut self, forward: bool) {
+        let Some(q) = self.last_search.clone() else { return self.toast("No search yet: / searches") };
+        let hits = self.search_hits(&q);
+        if hits.is_empty() {
+            return self.toast(format!("No match for “{q}”"));
+        }
+        // The cursor sits on the end of the shown match: step from its start.
+        let start = self.sel_from.filter(|(a, _)| Some(*a) == self.thread).map_or(self.caret, |(_, o)| o);
+        let here = self.thread_pos(self.thread, start);
+        let h = if forward {
+            hits.iter().find(|h| (h.at, h.start) > here).unwrap_or(&hits[0])
+        } else {
+            hits.iter().rev().find(|h| (h.at, h.start) < here).unwrap_or(&hits[hits.len() - 1])
+        };
+        self.show_hit(*h);
+    }
+
+    fn render_search(&self, w: f32, h: f32) -> Option<AnyElement> {
+        let s = self.search.as_ref()?;
+        let width = (col_w() * self.zoom + 40.0).clamp(320.0_f32.min(w - 24.0), (w - 24.0).max(200.0)).min(720.0);
+        let chars = ((width - 90.0) / 7.2) as usize;
+        let shown = 8;
+        let from = s.sel.saturating_sub(shown / 2).min(s.hits.len().saturating_sub(shown));
+        let count = match s.hits.len() {
+            0 if s.query.trim().is_empty() => String::new(),
+            0 => "no matches".to_owned(),
+            n if n >= crate::search::LIMIT => format!("{} of {n}+", s.sel + 1),
+            n => format!("{} of {n}", s.sel + 1),
+        };
+        let mut list = div().flex().flex_col();
+        for (i, hit) in s.hits.iter().enumerate().skip(from).take(shown) {
+            let Some((a, text)) = self.anchors.get(hit.at) else { continue };
+            let who = match self.nb.blocks.get(a.block) {
+                Some(Block::User { .. }) => "you",
+                Some(Block::Agent { .. }) => "claude",
+                Some(Block::Terminal { .. }) => "term",
+                _ => "",
+            };
+            let (line, r) = crate::search::snippet(text, hit.start, hit.end, chars / 3, chars);
+            let on = i == s.sel;
+            let base = font(sans());
+            let color = if on { p().ink } else { p().ink2 };
+            let mut runs = Vec::new();
+            for (len, hl) in [(r.start, false), (r.end - r.start, true), (line.len() - r.end, false)] {
+                if len > 0 {
+                    runs.push(if hl {
+                        TextRun { background_color: Some(tint(p().accent, if on { 0x66 } else { 0x33 }).into()), ..plain_run(len, base.clone(), p().ink) }
+                    } else {
+                        plain_run(len, base.clone(), color)
+                    });
+                }
+            }
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .when(on, |d| d.bg(rgb(p().sunken)))
+                    .child(div().flex_none().w(px(44.0)).font_family(mono()).text_size(px(10.5)).text_color(rgb(p().faint)).child(who))
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_size(px(13.0)).child(StyledText::new(line).with_runs(runs))),
+            );
+        }
+        let head = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(10.0))
+            .pb(px(6.0))
+            .child(div().font_family(mono()).text_size(px(13.0)).text_color(rgb(p().ink)).child(format!("/{}▏", s.query)))
+            .child(div().font_family(mono()).text_size(px(11.0)).text_color(rgb(p().muted)).child(count));
+        let hint = div()
+            .px(px(10.0))
+            .pt(px(6.0))
+            .font_family(mono())
+            .text_size(px(10.5))
+            .text_color(rgb(p().faint))
+            .child("↑↓ move · enter stays here · esc goes back");
+        Some(
+            div()
+                .absolute()
+                .left(px((w - width) / 2.0))
+                .bottom(px(STATUS_H + 14.0))
+                .w(px(width))
+                .max_h(px(h * 0.6))
+                .p(px(8.0))
+                .rounded(px(12.0))
+                .bg(rgb(p().card))
+                .border_1()
+                .border_color(rgb(p().card_border))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .child(head)
+                .when(!s.hits.is_empty(), |d| d.child(list))
+                .child(hint)
+                .into_any_element(),
+        )
     }
 
     fn toggle_selection(&mut self, lines: bool) {
@@ -8242,6 +8496,10 @@ impl Render for Pad {
                 }
                 root = root.child(card);
             }
+        }
+
+        if let Some(el) = self.render_search(w, h) {
+            root = root.child(el);
         }
 
         // ---- status bar: vim mode and command line on the left, the agent on the right

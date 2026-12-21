@@ -17,6 +17,7 @@ mod markdown;
 mod motion;
 mod notebook;
 mod recording_cue;
+mod search;
 mod terminal;
 mod theme;
 mod timeline;
