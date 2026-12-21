@@ -124,24 +124,6 @@ const drawTool = defineTool({
 	},
 });
 
-const checkpointTool = defineTool({
-	name: "checkpoint",
-	description:
-		"Optional bookmark for a major learning moment. Skip most turns. Call at most once, after the full answer. " +
-		"Use the current notebook turn ID. The recap appears only in the margin and this call ends the reply.",
-	parameters: Type.Object({
-		requestId: Type.String({ description: "Copy the ID from the current <timeline_turn> tag." }),
-		kind: Type.String({ enum: ["concept", "breakthrough", "milestone"] }),
-		title: Type.String({ minLength: 1, maxLength: 64, description: "A specific topic in 2–6 words." }),
-		summary: Type.String({ minLength: 1, maxLength: 165, description: "One concrete takeaway from the exchange, in your own words." }),
-	}),
-	async execute(args) {
-		const result = await canvas("checkpoint", { requestId: args.requestId, kind: args.kind, title: args.title, summary: args.summary });
-		if (!result?.ok) throw new Error(result?.error ?? "Timeline entry could not be saved.");
-		return { output: [{ type: "text", text: "Timeline updated." }], control: { terminate: true } };
-	},
-});
-
 const sidePanelTool = defineTool({
 	name: "side_panel",
 	description:
@@ -599,9 +581,7 @@ How you answer:
 - Diagrams: either a fenced \`\`\`svg block (rendered as an image; give it a viewBox, keep it clean, transparent background, readable 14-18px text in IBM Plex Sans, and stay in one consistent palette: strokes and text #26241f, accents and highlights #c15f3c, fills #f1e9db), or the sketch tool for hand-drawn figures (always your terracotta pen). Prefer svg for precise diagrams (flowcharts, architectures, plots); sketch for quick visual explanations and for marking up the human's own work.
 - The human annotates with ink: circles, arrows, scribbles, handwriting. Their message tells you what changed and includes images; read the handwriting carefully. Respond to annotations as you would to comments.
 - You may draw on their page (sketch with anchor 'page') to answer in place: circle, underline, point, label, or correct. Erase only when correcting or asked.
-- Keep the timeline sparse. Most replies should end without a checkpoint. Skip side questions, names, dates, trivia, clarifications, routine tasks, hints, acknowledgments and repeated explanations. For example, how Lean checks proofs can deserve a bookmark. Who created Lean does not. When unsure, skip it.
-- Save one checkpoint for a substantial new mental model ("concept"), a learner demonstrating understanding by applying an idea or correcting a misconception ("breakthrough"), or a significant decision, completed solution or explicitly requested bookmark ("milestone"). Prefer one takeaway for a sequence of related turns. Do not infer mastery from agreement.
-- If you mark a checkpoint, use the current <timeline_turn> ID after the full visible answer. Write the takeaway in the human's language. Omit mark IDs, raw markup and answers to open exercises. Never narrate the tool call.
+- The timeline in the notebook's margin is written separately, from the whole conversation; you don't keep it.
 - Be concise and warm. Never use emojis.
 - You also have read/write/edit/bash tools in a scratch workspace (${WORKSPACE}); use them when running code or computing something actually helps.
 - Code editor: the side panel can hold one file in a real editor (code_open). Use it when code is the subject: the human wants to write, read, debug or be walked through code. While it is open, each of their messages tells you the file, their cursor and selection, the text when it changed, and where they drew on it (lines and columns, plus a picture). Point at code with code_mark rather than quoting it at length; change it with code_edit so they see the change happen. Short snippets that are just part of an answer still belong in your reply as fenced code.
@@ -630,7 +610,6 @@ async function main(): Promise<void> {
 			sections: [section("notebook", () => "The human sees your reply rendered in their notebook as you write it.", { tag: true })],
 			tools: [
 				drawTool,
-				checkpointTool,
 				skillTool,
 				skillMapTool,
 				codeOpenTool,
@@ -851,6 +830,41 @@ async function main(): Promise<void> {
 		}
 	};
 
+	// The margin timeline: a separate call reads the whole conversation (as the app condenses it) and picks the
+	// stops, as many as its length and content call for, merging stretches of turns once it is long.
+	const summarizer = runtime.getModel("anthropic", "claude-sonnet-5-5") ?? describer;
+	const buildTimeline = async (message: { requestId: string; turns: { n: number; human: string; reply: string }[]; target: number }) => {
+		const turns = message.turns ?? [];
+		const target = Math.max(1, Number(message.target) || 1);
+		const transcript = turns.map((t) => `[${t.n}] HUMAN: ${t.human}\nCLAUDE: ${t.reply}`).join("\n\n");
+		try {
+			const answer = await runtime.completeSimple(
+				summarizer,
+				{
+					systemPrompt:
+						"You write the timeline in the margin of a learning notebook: a list of stops a person uses to see what a conversation covered and jump back to it. " +
+						`The conversation has ${turns.length} turns (numbered; long ones are cut short). Choose about ${target} stops: fewer if it truly covers less, a few more if it covers more ground. ` +
+						"Each stop marks the turn where something worth returning to starts: a new concept explained, a misconception corrected, the person applying an idea on their own, a decision, a finished result. " +
+						"When the conversation is short, single turns can be stops; when it is long, a stop stands for a whole stretch about one thing: put it at the stretch's first turn and say what the stretch established. " +
+						"Spread the stops over the whole conversation, in order, never two on one turn. Skip greetings, logistics and acknowledgments.\n" +
+						"Kinds: concept (an idea explained), breakthrough (the person showed they understood, or fixed a misconception), milestone (a decision, a result, a stage reached).\n" +
+						"Title: the specific topic in 2 to 6 words. Summary: one concrete takeaway in at most 160 characters, in the person's language, in your own words; never reveal answers to exercises still open, no markup.\n" +
+						'Answer with only a JSON array, in turn order: [{"turn": 3, "kind": "concept", "title": "…", "summary": "…"}]',
+					messages: [{ role: "user", content: transcript, timestamp: Date.now() }],
+				},
+				{ maxTokens: Math.min(8000, 400 + target * 160) },
+			);
+			const text = answer.content.flatMap((b: any) => (b.type === "text" ? [b.text] : [])).join("");
+			const json = text.slice(text.indexOf("["), text.lastIndexOf("]") + 1);
+			const entries = (JSON.parse(json) as any[])
+				.filter((e) => Number.isInteger(e?.turn) && typeof e?.title === "string" && typeof e?.summary === "string")
+				.map((e) => ({ turn: e.turn, kind: ["concept", "breakthrough", "milestone"].includes(e.kind) ? e.kind : "concept", title: e.title, summary: e.summary }));
+			emit({ type: "timeline", requestId: message.requestId, entries });
+		} catch (error) {
+			emit({ type: "timeline", requestId: message.requestId, error: error instanceof Error ? error.message : String(error) });
+		}
+	};
+
 	const shouldRespond = async (message: { requestId: string; image: string; text: string }) => {
 		if (!jev) return emit({ type: "verdict", requestId: message.requestId, error: "no Jev model" });
 		try {
@@ -892,7 +906,7 @@ async function main(): Promise<void> {
 			switch (message.type) {
 				case "send": {
 					const images = (message.images ?? []).map((i: { data: string; mimeType: string }) => ({ type: "image", data: i.data, mimeType: i.mimeType }));
-					const turn = message.text + "\n<timeline_turn>" + message.requestId + "</timeline_turn>";
+					const turn = message.text;
 					const content = images.length ? [{ type: "text", text: turn }, ...images] : turn;
 					// While the agent watches the desk its run never ends by itself, so a message must reach it mid-run.
 					const steer = busy && watchingDesk;
@@ -914,6 +928,9 @@ async function main(): Promise<void> {
 				}
 				case "should_respond":
 					void shouldRespond(message);
+					break;
+				case "timeline":
+					void buildTimeline(message);
 					break;
 				case "abort":
 					await conv.abort(context);

@@ -451,6 +451,8 @@ pub struct Pad {
     jev: Option<String>,
     jev_note: Option<String>,
     jev_pending: Option<String>,
+    /// The timeline being rewritten from the conversation: its request, and how many turns it was given.
+    timeline_pending: Option<(String, usize)>,
     pen_new_ink: bool,
     pen_lift_at: Option<Instant>,
     last_jev: Option<Instant>,
@@ -741,6 +743,7 @@ impl Pad {
             jev: None,
             jev_note: None,
             jev_pending: None,
+            timeline_pending: None,
             pen_new_ink: false,
             pen_lift_at: None,
             last_jev: None,
@@ -1672,7 +1675,12 @@ impl Pad {
             (true, true) => {
                 if tool == Tool::Eraser {
                     ink::erase(&mut doc.ink, cx_, cy, ERASER_R);
-                    doc.notes.retain(|n| (n.x - cx_).abs() > 30.0 || (n.y + 10.0 - cy).abs() > 16.0);
+                    let xs: Vec<f32> = doc.notes.iter().map(|n| doc.note_x(n, cell)).collect();
+                    let mut xs = xs.into_iter();
+                    doc.notes.retain(|n| {
+                        let x = xs.next().unwrap_or(n.x);
+                        (x - cx_).abs() > 30.0 || (n.y + 10.0 - cy).abs() > 16.0
+                    });
                 } else if let Some(s) = doc.ink.last_mut() {
                     s.push(Sample { x: cx_, y: cy, pressure });
                 }
@@ -2651,6 +2659,7 @@ impl Pad {
                 self.model = Some(model);
                 self.models = models.into_iter().map(|(id, name)| (id.into(), name.into())).collect();
                 self.agent_down = None;
+                self.refresh_timeline();
             }
             FromAgent::Busy(busy) => {
                 self.agent_busy = busy;
@@ -2661,6 +2670,19 @@ impl Pad {
                     }
                     self.msg_open = false;
                     self.touch();
+                    self.refresh_timeline();
+                }
+            }
+            FromAgent::Timeline { request_id, entries } => {
+                if let Some((_, turns)) = self.timeline_pending.take_if(|(id, _)| *id == request_id) {
+                    match entries {
+                        Ok(entries) if !entries.is_empty() => {
+                            self.nb.set_timeline(entries, turns);
+                            self.touch();
+                        }
+                        Ok(_) => eprintln!("timeline: no stops came back"),
+                        Err(e) => eprintln!("timeline: {e}"),
+                    }
                 }
             }
             FromAgent::Jev { model, reason } => {
@@ -2727,6 +2749,24 @@ impl Pad {
                 self.toast(e);
             }
         }
+    }
+
+    /// Rewrite the margin timeline from the whole conversation when enough has been said since it was last
+    /// written: after every turn while the conversation is short, every eighth or so of it once it is long.
+    fn refresh_timeline(&mut self) {
+        if self.timeline_pending.is_some() || self.agent_down.is_some() {
+            return;
+        }
+        let n = self.nb.blocks.iter().filter(|b| matches!(b, Block::User { .. })).count();
+        let covered = self.nb.timeline_turns;
+        let step = if n <= 12 { 1 } else { n / 8 };
+        if n < 2 || (covered <= n && n - covered < step) {
+            return;
+        }
+        let id = format!("timeline-{}-{n}", self.nb.file.as_deref().unwrap_or("current"));
+        let turns = self.nb.timeline_turns(120_000);
+        let _ = self.agent.send(ToAgent::Timeline { request_id: id.clone(), turns, target: crate::timeline::stops_for(n) });
+        self.timeline_pending = Some((id, n));
     }
 
     fn set_text(&mut self, text: String, finished: bool) {
@@ -4436,6 +4476,8 @@ impl Pad {
         let handoff = (nb.conversation.is_none() && !nb.blocks.is_empty()).then(|| notebook::transcript(&nb.blocks));
         let _ = self.agent.send(ToAgent::Open { conversation: nb.conversation.clone(), handoff });
         self.nb = nb;
+        self.timeline_pending = None;
+        self.refresh_timeline();
         self.notebooks = None;
         self.progress = self.nb.skills.as_ref().is_some_and(|m| m.open);
         if self.progress {
@@ -7225,7 +7267,7 @@ impl Pad {
             body = body.child(
                 div()
                     .absolute()
-                    .left(px(lx(note.x)))
+                    .left(px(lx(doc.note_x(note, cell))))
                     .top(px(y))
                     .max_w(px(360.0 * s))
                     .font_family(serif())

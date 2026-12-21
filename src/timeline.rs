@@ -60,6 +60,16 @@ impl Recap {
     }
 }
 
+/// About how many stops a conversation of `turns` turns gets: most turns while it is short (10 turns: 6),
+/// then slowly more as it grows, each standing for a longer stretch (30: 13, 100: 20, 1000: 53).
+pub fn stops_for(turns: usize) -> usize {
+    if turns <= 10 {
+        (turns * 6).div_ceil(10).max(1)
+    } else {
+        (6.0 + 1.5 * ((turns - 10) as f32).sqrt()).round() as usize
+    }
+}
+
 impl Notebook {
     // Optional local import for notebooks created before timeline summaries.
     pub fn import_recaps(&mut self, path: &Path) {
@@ -104,6 +114,56 @@ impl Notebook {
         false
     }
 
+    /// The conversation's turns for the timeline writer: (number from 1, the human's words, the reply's text),
+    /// each cut so the whole stays near `budget` characters however long the conversation is.
+    pub fn timeline_turns(&self, budget: usize) -> Vec<(usize, String, String)> {
+        let mut turns: Vec<(String, String)> = Vec::new();
+        for block in &self.blocks {
+            match block {
+                Block::User { text, attachment, quote, .. } => {
+                    let mut human = text.clone();
+                    if let Some(q) = quote {
+                        human = format!("(about \"{}\") {human}", compact(q, 120));
+                    }
+                    if let Some(a) = attachment {
+                        human.push_str(&format!(" [pen: {a}]"));
+                    }
+                    turns.push((human, String::new()));
+                }
+                Block::Agent { parts, .. } => {
+                    if let Some((_, reply)) = turns.last_mut() {
+                        for part in parts {
+                            if let crate::notebook::Part::Text(t) = part {
+                                reply.push_str(t);
+                                reply.push('\n');
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let each = (budget / turns.len().max(1)).clamp(160, 4000);
+        turns
+            .into_iter()
+            .enumerate()
+            .map(|(i, (h, r))| (i + 1, compact(&h, each * 2 / 5), compact(&r, each * 3 / 5)))
+            .collect()
+    }
+
+    /// Replace every recap with the timeline writer's stops (turn numbers from 1, as `timeline_turns` gave them).
+    pub fn set_timeline(&mut self, entries: Vec<(usize, Recap)>, turns: usize) {
+        let entries: HashMap<usize, Recap> = entries.into_iter().filter_map(|(n, r)| Some((n, r.clean()?))).collect();
+        let mut n = 0;
+        for block in &mut self.blocks {
+            if let Block::User { recap, .. } = block {
+                n += 1;
+                *recap = entries.get(&n).cloned();
+            }
+        }
+        self.timeline_turns = turns;
+    }
+
     pub fn timeline(&self) -> Vec<(usize, Recap)> {
         let mut marks = Vec::new();
         let mut legacy_turn = None;
@@ -120,7 +180,7 @@ impl Notebook {
                 _ => {}
             }
             // Preserve explicit bookmarks from before structured recaps.
-            if let Some(turn) = legacy_turn {
+            if let Some(turn) = legacy_turn.filter(|_| self.timeline_turns == 0) {
                 if let Some(c) = self.checkpoints.iter().find(|c| c.block == i && c.agent) {
                     marks.push((
                         turn,
@@ -251,6 +311,28 @@ mod tests {
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].1.title, "How Lean checks proofs");
         assert_eq!(restored.blocks.len(), 3);
+    }
+
+    #[test]
+    fn stops_grow_with_the_conversation_but_slower_than_it() {
+        assert_eq!(stops_for(1), 1);
+        assert_eq!(stops_for(10), 6);
+        assert_eq!(stops_for(31), 13);
+        assert!(stops_for(1000) > 40 && stops_for(1000) < 70);
+    }
+
+    #[test]
+    fn a_rewritten_timeline_replaces_every_old_stop() {
+        let mut nb = Notebook::default();
+        nb.blocks = vec![turn("a"), turn("b"), turn("c")];
+        nb.checkpoints.push(Checkpoint { block: 0, agent: true, title: "Old bookmark".into(), summary: "From before.".into() });
+        let old = Recap { kind: Kind::Milestone, title: "Old".into(), summary: "Stale.".into() };
+        assert!(nb.record_recap("a", old));
+        assert_eq!(nb.timeline_turns(10_000).len(), 3);
+        let stop = |t: &str| Recap { kind: Kind::Concept, title: t.into(), summary: "Takeaway.".into() };
+        nb.set_timeline(vec![(2, stop("Second")), (3, stop("Third")), (9, stop("Nowhere"))], 3);
+        let titles: Vec<_> = nb.timeline().into_iter().map(|(i, r)| (i, r.title)).collect();
+        assert_eq!(titles, vec![(1, "Second".to_owned()), (2, "Third".to_owned())]);
     }
 
     #[test]

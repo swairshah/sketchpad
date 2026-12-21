@@ -32,6 +32,13 @@ pub enum ToAgent {
         image: Vec<u8>,
         text: String,
     },
+    /// Rewrite the margin timeline from the whole conversation: its turns (number, the human's words, the
+    /// reply), condensed, and about how many stops to make.
+    Timeline {
+        request_id: String,
+        turns: Vec<(usize, String, String)>,
+        target: usize,
+    },
     Abort,
     Reset,
     /// Switch the conversation's model ("provider/id"), from the next request on.
@@ -73,6 +80,11 @@ pub enum FromAgent {
     Described {
         request_id: String,
         text: String,
+    },
+    /// The timeline's stops: (turn number, recap), or why there are none.
+    Timeline {
+        request_id: String,
+        entries: Result<Vec<(usize, crate::timeline::Recap)>, String>,
     },
     Error(String),
     Exited(String),
@@ -158,6 +170,21 @@ pub fn spawn(requests: Receiver<ToAgent>, events: Sender<FromAgent>) {
                         request_id: s("requestId"),
                         text: s("text"),
                     },
+                    Some("timeline") => FromAgent::Timeline {
+                        request_id: s("requestId"),
+                        entries: match v.get("error").and_then(Value::as_str) {
+                            Some(e) => Err(e.to_owned()),
+                            None => Ok(v
+                                .get("entries")
+                                .and_then(Value::as_array)
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|e| Some((e.get("turn")?.as_u64()? as usize, serde_json::from_value(e.clone()).ok()?)))
+                                        .collect()
+                                })
+                                .unwrap_or_default()),
+                        },
+                    },
                     Some("error") => FromAgent::Error(s("message")),
                     Some("conversation") => FromAgent::Conversation(s("id")),
                     _ => continue,
@@ -197,6 +224,15 @@ pub fn spawn(requests: Receiver<ToAgent>, events: Sender<FromAgent>) {
                     "requestId": request_id,
                     "image": STANDARD.encode(image),
                     "text": text,
+                }),
+                ToAgent::Timeline { request_id, turns, target } => json!({
+                    "type": "timeline",
+                    "requestId": request_id,
+                    "target": target,
+                    "turns": turns
+                        .iter()
+                        .map(|(n, human, reply)| json!({"n": n, "human": human, "reply": reply}))
+                        .collect::<Vec<_>>(),
                 }),
                 ToAgent::Abort => json!({"type": "abort"}),
                 ToAgent::Reset => json!({"type": "reset"}),

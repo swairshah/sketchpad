@@ -143,6 +143,9 @@ pub struct Notebook {
     /// Content activity survives copying between notebook.json and the archive.
     #[serde(default)]
     pub last_activity: Option<SystemTime>,
+    /// How many turns the timeline was last written from (0: never, its stops came from the old per-reply checkpoints).
+    #[serde(default)]
+    pub timeline_turns: usize,
     #[serde(skip)]
     pub(crate) content_hash: Option<u64>,
 }
