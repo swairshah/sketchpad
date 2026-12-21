@@ -290,7 +290,11 @@ struct Side {
 const SIDE_SLIDE: f32 = 0.22;
 /// The narrowest the panel can be dragged, and the least it leaves the notebook.
 const SIDE_MIN: f32 = 280.0;
-const NOTEBOOK_MIN: f32 = 340.0;
+/// The notebook's least margin each side of its column, and the least it shrinks to: the panel's grip
+/// stops where the notebook could no longer keep both.
+const NB_MARGIN: f32 = 96.0;
+const MIN_ZOOM: f32 = 0.45;
+const NOTEBOOK_MIN: f32 = COL_W * MIN_ZOOM + 2.0 * NB_MARGIN;
 
 /// What the side panel can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7471,7 +7475,9 @@ impl Render for Pad {
         self.viewport = ((self.window_w - self.side_width()).max(1.0), f32::from(size.height));
         // A narrow window shows the whole notebook smaller instead of cropping it,
         // so handwriting stays where it was written relative to the text.
-        self.zoom = ((self.viewport.0 - 70.0) / (COL_W + 140.0)).clamp(0.5, 1.0) * self.text_scale;
+        // The column keeps clear margins (the rail, the notebooks button) however narrow the notebook gets: it shrinks first.
+        let fit = ((self.viewport.0 - 2.0 * NB_MARGIN) / COL_W).min((self.viewport.0 - 70.0) / (COL_W + 140.0));
+        self.zoom = fit.clamp(MIN_ZOOM, 1.0) * self.text_scale;
         ZOOM.with(|z| z.set(self.zoom));
         self.scale = window.scale_factor();
         // Pages the book no longer shows give their GPU textures back.
