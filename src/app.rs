@@ -375,6 +375,8 @@ pub struct Pad {
     zoom: f32,
     /// The human's text size (ctrl+= / ctrl+- / ctrl+0), a factor on `zoom`.
     text_scale: f32,
+    /// The side panel's own text size (the code editor, the skill map): ctrl+= there changes only it.
+    side_scale: f32,
     scale: f32,
     /// Where the window is on screen (for mapping the pen/touch digitizer).
     geometry: crate::geometry::Shared,
@@ -668,6 +670,7 @@ impl Pad {
             side_resizing: false,
             zoom: 1.0,
             text_scale: settings.get("text_scale").and_then(Value::as_f64).map_or(1.0, |v| v as f32),
+            side_scale: settings.get("side_text_scale").and_then(Value::as_f64).map_or(1.0, |v| v as f32),
             scale: 1.5,
             geometry: crate::geometry::spawn(),
             window_active: true,
@@ -991,6 +994,26 @@ impl Pad {
     }
 
     fn side_key(&mut self, key: &vim::Key, cx: &mut Context<Self>) {
+        // ctrl+= / ctrl+- / ctrl+0: the panel's own size (the book's zoom), never the notebook's.
+        if key.ctrl && matches!(key.key.as_str(), "=" | "+" | "-" | "0") {
+            if self.book_shown() {
+                let cmd = match key.key.as_str() {
+                    "-" => "zoom out",
+                    "0" => "zoom",
+                    _ => "zoom in",
+                };
+                self.book_command(cmd);
+                let z = self.book.as_ref().map_or(1.0, |b| b.zoom());
+                return self.toast(format!("Book zoom {:.0}%", z * 100.0));
+            }
+            self.set_side_scale(match key.key.as_str() {
+                "-" => self.side_scale / 1.1,
+                "0" => 1.0,
+                _ => self.side_scale * 1.1,
+            });
+            self.code_reveal();
+            return self.toast(format!("Side panel text {:.0}%", self.side_scale * 100.0));
+        }
         if self.code_shown() {
             return self.code_key(key, cx);
         }
@@ -1317,7 +1340,7 @@ impl Pad {
         }
         let doc = self.code.as_ref()?;
         let (card, _) = self.side_layout()?;
-        let s = self.text_scale;
+        let s = self.side_scale;
         let body = Rect::new(card.x, card.y + SIDE_HEAD, card.w, (card.h - SIDE_HEAD - STATUS_H).max(10.0));
         let digits = doc.editor.lines.len().to_string().len().max(3) as f32;
         let gutter = (digits + 2.0) * self.code_cell * s * 0.86;
@@ -1404,14 +1427,6 @@ impl Pad {
         // Ink undo and text size work here as on the page.
         if key.ctrl && key.key == "z" {
             return self.perform(if key.shift { Action::Redo } else { Action::Undo }, cx);
-        }
-        if key.ctrl && matches!(key.key.as_str(), "=" | "+" | "-" | "0") {
-            self.set_text_scale(match key.key.as_str() {
-                "-" => self.text_scale / 1.1,
-                "0" => 1.0,
-                _ => self.text_scale * 1.1,
-            });
-            return self.toast(format!("Text size {:.0}%", self.text_scale * 100.0));
         }
         if key.ctrl && key.key == "l" {
             return self.ask_about_code();
@@ -1634,7 +1649,7 @@ impl Pad {
     /// Fingers on the code: drag scrolls, a tap moves the cursor. Returns whether it was ours.
     fn code_touch_event(&mut self, centroid: Option<(f32, f32)>) -> bool {
         let Some(t) = self.code_touch.as_mut() else { return false };
-        let s = self.text_scale;
+        let s = self.side_scale;
         match centroid {
             Some(c) => {
                 let (dx, dy) = (c.0 - t.last.0, c.1 - t.last.1);
@@ -3621,7 +3636,7 @@ impl Pad {
                 "0" => 1.0,
                 _ => self.text_scale * 1.1,
             });
-            self.toast(format!("Text size {:.0}%", self.text_scale * 100.0));
+            self.toast(format!("Notebook text {:.0}%", self.text_scale * 100.0));
             cx.notify();
             return;
         }
@@ -4401,6 +4416,11 @@ impl Pad {
     fn set_text_scale(&mut self, scale: f32) {
         self.text_scale = scale.clamp(0.6, 2.0);
         save_setting("text_scale", json!(self.text_scale));
+    }
+
+    fn set_side_scale(&mut self, scale: f32) {
+        self.side_scale = scale.clamp(0.6, 2.0);
+        save_setting("side_text_scale", json!(self.side_scale));
     }
 
     fn set_finger_draw(&mut self, on: bool) {
@@ -6511,7 +6531,7 @@ impl Pad {
     /// The skill map: each subskill with its level as five steps, the one in focus in terracotta,
     /// and the tutor's note under it.
     fn render_progress(&self, map: &SkillMap) -> AnyElement {
-        let s = self.text_scale;
+        let s = self.side_scale;
         let mut col = div()
             .id("progress")
             .flex_1()
@@ -7195,9 +7215,9 @@ impl Pad {
             }),
         )
         .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
-            let d = ev.delta.pixel_delta(px(code::LH * this.text_scale));
+            let d = ev.delta.pixel_delta(px(code::LH * this.side_scale));
             let view = this.code_geom().map(|g| g.view_h);
-            let s = this.text_scale;
+            let s = this.side_scale;
             if let (Some(doc), Some(h)) = (this.code.as_mut(), view) {
                 doc.scroll -= f32::from(d.y) / s;
                 doc.scroll_x -= f32::from(d.x) / s;
