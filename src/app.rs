@@ -7808,9 +7808,7 @@ impl Render for Pad {
         ZOOM.with(|z| z.set(self.zoom));
         // Bigger text wraps in a narrower column, inside the same margins.
         let room = (vw - 2.0 * margin) / self.zoom;
-        // Smaller text fits more words on a line rather than shrinking the column (and widening the margins).
-        let widest = COL_W / self.text_scale.min(1.0);
-        COL.with(|c| c.set(room.clamp(COL_W * 0.4, widest)));
+        COL.with(|c| c.set(room.clamp(COL_W * 0.4, COL_W)));
         if let Some((i, frac, fy, left)) = self.keep_view.take() {
             if let Some(&(top, h)) = self.measured.borrow().blocks.get(i) {
                 let y = if frac <= 1.0 { top + frac * h } else { top + h + (frac - 1.0) / self.zoom };
