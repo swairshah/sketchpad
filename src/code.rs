@@ -619,6 +619,19 @@ impl Doc {
         c as f32 * cell
     }
 
+    /// Where an agent note sits: where it was put, unless the text of its line has
+    /// grown under it since, in which case just past that text (and back home when
+    /// the text shrinks again).
+    pub fn note_x(&self, note: &Note, cell: f32) -> f32 {
+        let row = (note.y / LH).floor().max(0.0) as usize;
+        let Some(line) = self.editor.lines.get(row) else { return note.x };
+        let len = line.iter().rposition(|c| !c.is_whitespace()).map_or(0, |i| i + 1);
+        if len == 0 {
+            return note.x;
+        }
+        note.x.max(PAD + self.col_x(row, len, cell) + cell * 2.0)
+    }
+
     /// The char at a point (code px, PAD included) -> (row, col).
     pub fn hit(&self, x: f32, y: f32, cell: f32) -> (usize, usize) {
         let row = ((y / LH).floor().max(0.0) as usize).min(self.editor.lines.len() - 1);
