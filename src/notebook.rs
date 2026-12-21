@@ -146,6 +146,13 @@ pub struct Notebook {
     /// How many turns the timeline was last written from (0: never, its stops came from the old per-reply checkpoints).
     #[serde(default)]
     pub timeline_turns: usize,
+    /// The book open in this notebook's side panel (a pdf's path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book: Option<String>,
+    /// What the side panel showed when the notebook was last saved: "code", "book", "progress", or "closed".
+    /// None: saved before notebooks kept their own panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
     #[serde(skip)]
     pub(crate) content_hash: Option<u64>,
 }

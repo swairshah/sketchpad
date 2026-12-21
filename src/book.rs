@@ -803,6 +803,13 @@ impl Drop for Reader {
 }
 
 impl Reader {
+    /// Put the book away: its state is saved (on drop), and every page texture it holds is handed back.
+    pub fn close(mut self) -> Vec<Arc<RenderImage>> {
+        let mut out = std::mem::take(&mut self.retired);
+        out.extend(self.images.drain().map(|(_, (_, _, img))| img));
+        out
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         let path = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
         if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {

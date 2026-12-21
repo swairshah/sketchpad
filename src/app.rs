@@ -468,6 +468,8 @@ pub struct Pad {
     keep_view: Option<(usize, f32, f32, u8)>,
     /// `/`: searching the conversation.
     search: Option<Search>,
+    /// Page textures of a book put away, to hand back to the GPU on the next frame.
+    book_retired: Vec<std::sync::Arc<gpui::RenderImage>>,
     /// The last search Enter kept, for n / N in the thread.
     last_search: Option<String>,
     pen_new_ink: bool,
@@ -771,6 +773,7 @@ impl Pad {
             timeline_pending: None,
             keep_view: None,
             search: None,
+            book_retired: Vec::new(),
             last_search: None,
             pen_new_ink: false,
             pen_lift_at: None,
@@ -831,21 +834,7 @@ impl Pad {
             pad.nb.conversation = Some("root".to_owned());
         }
         let _ = pad.agent.send(ToAgent::Open { conversation: pad.nb.conversation.clone(), handoff: None });
-        if let Some(saved) = pad.nb.code.clone() {
-            match code::Doc::restore(&saved) {
-                Ok(doc) => {
-                    pad.code = Some(doc);
-                    if saved.open {
-                        pad.open_side(false);
-                    }
-                }
-                Err(e) => pad.toast(e),
-            }
-        }
-        if pad.nb.skills.as_ref().is_some_and(|m| m.open) {
-            pad.progress = true;
-            pad.open_side(false);
-        }
+        pad.restore_side();
         // A run cut off by a crash is resumed by the agent and streams again.
         if let Some(parts) = pad.nb.open_agent() {
             parts.retain(|p| !matches!(p, Part::Text(t) if t.trim().is_empty()));
@@ -924,6 +913,59 @@ impl Pad {
     }
 
     // ------------------------------------------------------------- side panel
+
+    /// The side panel as this notebook left it: its code, its book, and what was in front (or closed).
+    fn restore_side(&mut self) {
+        self.code = self.nb.code.clone().and_then(|saved| match code::Doc::restore(&saved) {
+            Ok(doc) => Some(doc),
+            Err(e) => {
+                self.toast(e);
+                None
+            }
+        });
+        let have = self.book.as_ref().map(|b| b.path.to_string_lossy().into_owned());
+        if have != self.nb.book {
+            if let Some(old) = self.book.take() {
+                self.book_retired.extend(old.close());
+            }
+            if let Some(path) = self.nb.book.clone() {
+                match book::Reader::open(std::path::Path::new(&path)) {
+                    Ok(r) => self.book = Some(r),
+                    Err(e) => self.toast(format!("Could not open the book: {e}")),
+                }
+            }
+        }
+        let skills_open = self.nb.skills.as_ref().is_some_and(|m| m.open);
+        self.progress = skills_open;
+        let side = self.nb.side.clone().unwrap_or_else(|| {
+            // Saved before notebooks kept their own panel.
+            if skills_open {
+                "progress"
+            } else if self.nb.code.as_ref().is_some_and(|c| c.open) {
+                "code"
+            } else {
+                "closed"
+            }
+            .to_owned()
+        });
+        let show = match side.as_str() {
+            "book" if self.book.is_some() => Some((true, false)),
+            "code" if self.code.is_some() => Some((false, false)),
+            "progress" if self.nb.skills.is_some() => Some((false, true)),
+            _ => None,
+        };
+        match show {
+            Some((book, progress)) => {
+                self.book_front = book;
+                self.progress = progress;
+                self.open_side(false);
+            }
+            None => {
+                self.book_front = false;
+                self.close_side();
+            }
+        }
+    }
 
     fn open_side(&mut self, focus: bool) {
         let side = self.side.get_or_insert_with(|| Side { focused: false, command: None, completion: None, from: 0.0, since: Instant::now(), open: true });
@@ -1310,11 +1352,8 @@ impl Pad {
             let reader = book::Reader::open(&path)?;
             save_setting("book", json!(reader.path));
             // the old one's pages go back to the GPU on the next frame
-            if let Some(mut old) = self.book.replace(reader) {
-                let images = std::mem::take(&mut old.retired);
-                if let Some(b) = self.book.as_mut() {
-                    b.retired.extend(images);
-                }
+            if let Some(old) = self.book.replace(reader) {
+                self.book_retired.extend(old.close());
             }
         }
         self.book_front = true;
@@ -4750,12 +4789,7 @@ impl Pad {
         self.timeline_pending = None;
         self.refresh_timeline();
         self.notebooks = None;
-        self.progress = self.nb.skills.as_ref().is_some_and(|m| m.open);
-        if self.progress {
-            self.open_side(false);
-        } else if self.code.is_none() {
-            self.close_side();
-        }
+        self.restore_side();
         self.terms.clear();
         self.term_focus = None;
         self.removed = None;
@@ -4772,12 +4806,6 @@ impl Pad {
         self.editor.row = self.editor.lines.len() - 1;
         self.editor.col = self.editor.lines[self.editor.row].len();
         self.editor.mode = Mode::Insert;
-        // The code stays open; this notebook's conversation hasn't seen it as it is now.
-        if let Some(doc) = self.code.as_mut() {
-            doc.told = 0;
-            doc.seen_ink.clear();
-            doc.sent_ink = None;
-        }
         *self.measured.borrow_mut() = Measured::default();
         self.reveal_transcript = false;
         self.opening_notebook = true;
@@ -5365,6 +5393,16 @@ impl Pad {
             map.open = on_progress;
         }
         self.nb.code = self.code.as_ref().map(|d| d.saved(open));
+        self.nb.book = self.book.as_ref().map(|b| b.path.to_string_lossy().into_owned());
+        self.nb.side = Some(
+            match self.face().filter(|_| open) {
+                Some(Face::Code) => "code",
+                Some(Face::Book) => "book",
+                Some(Face::Progress) => "progress",
+                None => "closed",
+            }
+            .to_owned(),
+        );
         self.nb.update_activity();
         if let Err(e) = self.nb.save(&notebook::path()) {
             self.toast(format!("Could not save: {e}"));
@@ -8156,6 +8194,9 @@ impl Render for Pad {
         }
         self.scale = window.scale_factor();
         // Pages the book no longer shows give their GPU textures back.
+        for img in self.book_retired.drain(..) {
+            let _ = window.drop_image(img);
+        }
         if let Some(b) = self.book.as_mut() {
             for img in b.retired.drain(..) {
                 let _ = window.drop_image(img);
