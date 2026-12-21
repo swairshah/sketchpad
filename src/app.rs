@@ -72,6 +72,7 @@ fn tint(c: u32, a: u8) -> gpui::Rgba {
 }
 const ERASER_R: f32 = 14.0;
 /// Width of the text column.
+/// The text column's full width (document px); narrower when the window can't hold it at the text size: see `col_w`.
 const COL_W: f32 = 760.0;
 const EDITOR_GUTTER: f32 = 52.0;
 const EDITOR_FONT: f32 = 15.0;
@@ -587,6 +588,14 @@ struct Picker {
 thread_local! {
     /// How much the notebook is scaled to fit the window (1 = full size).
     static ZOOM: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    /// The text column's width this frame (document px): set with the zoom.
+    static COL: std::cell::Cell<f32> = const { std::cell::Cell::new(COL_W) };
+}
+
+/// The text column's width (document px): COL_W, or less when larger text would run past the margins, so
+/// the text wraps narrower instead.
+fn col_w() -> f32 {
+    COL.with(|c| c.get())
 }
 
 fn zoom() -> f32 {
@@ -876,7 +885,7 @@ impl Pad {
 
     /// Left edge of the text column (document x is measured from the centre line).
     fn col_x(&self) -> f32 {
-        -COL_W / 2.0
+        -col_w() / 2.0
     }
 
     /// Height of the visible page, in document px.
@@ -2462,8 +2471,8 @@ impl Pad {
         let mut images = Vec::new();
         let mut context = format!(
             "\n\n<notebook>\nDocument coordinates: x in px from the notebook's centre line (the text column spans x={:.0}..{:.0}), y in px from the top of the notebook. The human is looking at y={:.0}..{:.0}. Your reply appears below this message at the bottom of the notebook.",
-            -COL_W / 2.0,
-            COL_W / 2.0,
+            -col_w() / 2.0,
+            col_w() / 2.0,
             self.scroll,
             self.scroll + h
         );
@@ -3133,7 +3142,7 @@ impl Pad {
         let Some(p) = self.pending.as_ref() else { return };
         let block = p.block;
         let Some(&(top, height)) = self.measured.borrow().blocks.get(block) else { return };
-        let region = Rect::new(self.col_x() - 40.0, top - 10.0, COL_W + 80.0, height + 20.0);
+        let region = Rect::new(self.col_x() - 40.0, top - 10.0, col_w() + 80.0, height + 20.0);
         let k = self.scale.max(1.0);
         let image_rect = self.measured.borrow().figures.get(&block).copied();
         let image = match self.nb.blocks.get(block) {
@@ -3998,7 +4007,7 @@ impl Pad {
                         Some(Block::Terminal { .. }) => m
                             .blocks
                             .get(a.block)
-                            .map(|b| Rect::new(0.0, b.0 + TERM_HEAD + a.item as f32 * TERM_LH, COL_W, TERM_LH)),
+                            .map(|b| Rect::new(0.0, b.0 + TERM_HEAD + a.item as f32 * TERM_LH, col_w(), TERM_LH)),
                         _ => None,
                     })
                 };
@@ -4836,7 +4845,7 @@ impl Pad {
     fn click_editor(&mut self, x: f32, y: f32) -> bool {
         let (sx, sy) = self.measured.borrow().editor_origin;
         let z = self.zoom;
-        if y < sy || x < sx - EDITOR_GUTTER * z || x > sx + COL_W * z {
+        if y < sy || x < sx - EDITOR_GUTTER * z || x > sx + col_w() * z {
             return false;
         }
         let vrow = ((y - sy) / (EDITOR_LH * z)).floor() as usize;
@@ -6227,7 +6236,7 @@ impl Pad {
                     )
                     .child(div().font_family(serif()).text_size(zp(21.0)).line_height(zp(27.0)).child(prompt.clone()));
                 if let Some(path) = image {
-                    let max_w = COL_W - 38.0;
+                    let max_w = col_w() - 38.0;
                     let k = (max_w / *width as f32).min(1.6);
                     let (iw, ih) = (*width as f32 * k, *height as f32 * k);
                     let m = measured.clone();
@@ -7028,7 +7037,7 @@ impl Pad {
             other => other,
         };
         // Mono: 0.6 em per char, after a verb up to "Edited" wide.
-        let fits = ((COL_W - EDITOR_GUTTER - 110.0) / (12.5 * 0.6)) as usize;
+        let fits = ((col_w() - EDITOR_GUTTER - 110.0) / (12.5 * 0.6)) as usize;
         let line = summary.split_whitespace().collect::<Vec<_>>().join(" ");
         let line = if line.chars().count() > fits { format!("{}…", line.chars().take(fits.saturating_sub(1)).collect::<String>()) } else { line };
         div()
@@ -7705,7 +7714,7 @@ impl Pad {
     }
 
     fn render_composer(&mut self, window: &mut Window) -> AnyElement {
-        let (rows, line_xs) = editor_layout(window, &self.editor, COL_W - EDITOR_GUTTER);
+        let (rows, line_xs) = editor_layout(window, &self.editor, col_w() - EDITOR_GUTTER);
         self.rows = rows;
         self.line_xs = line_xs;
         if std::mem::take(&mut self.reveal_transcript) {
@@ -7751,7 +7760,7 @@ impl Pad {
 fn notebook_column() -> gpui::Div {
     div()
         .font_family(sans())
-        .w(zp(COL_W))
+        .w(zp(col_w()))
         .flex()
         .flex_col()
         .gap(zp(BLOCK_GAP))
@@ -7780,6 +7789,10 @@ impl Render for Pad {
         let fit = ((self.viewport.0 - 2.0 * NB_MARGIN) / COL_W).min((self.viewport.0 - 70.0) / (COL_W + 140.0));
         self.zoom = fit.clamp(MIN_ZOOM, 1.0) * self.text_scale;
         ZOOM.with(|z| z.set(self.zoom));
+        // Keep the margins (and the timeline's gutter): bigger text wraps in a narrower column.
+        let vw = self.viewport.0;
+        let room = ((vw - 2.0 * NB_MARGIN) / self.zoom).min((vw - 70.0) / self.zoom - 140.0);
+        COL.with(|c| c.set(room.clamp(COL_W * 0.4, COL_W)));
         self.scale = window.scale_factor();
         // Pages the book no longer shows give their GPU textures back.
         if let Some(b) = self.book.as_mut() {
@@ -7802,7 +7815,7 @@ impl Render for Pad {
         }
         let (w, h) = self.viewport;
         let z = self.zoom;
-        let col_left = w / 2.0 - COL_W * z / 2.0;
+        let col_left = w / 2.0 - col_w() * z / 2.0;
         let layout = self.layout();
         let ink_color = theme::ink(COLORS[self.color]);
         {
@@ -7825,7 +7838,7 @@ impl Render for Pad {
             self.caret = self.caret.min(last_char(self.anchor_text(t)));
         }
         if let Some(c) = &self.comment {
-            self.comment_rows = editor_layout(window, &c.editor, COL_W - EDITOR_GUTTER - 24.0);
+            self.comment_rows = editor_layout(window, &c.editor, col_w() - EDITOR_GUTTER - 24.0);
         }
         {
             let mut m = self.measured.borrow_mut();
@@ -7844,7 +7857,7 @@ impl Render for Pad {
                         div().relative().child(self.render_block(i, b))
                     }))
                     .into_any_element();
-                let space = gpui::size(gpui::AvailableSpace::Definite(zp(COL_W)), gpui::AvailableSpace::MaxContent);
+                let space = gpui::size(gpui::AvailableSpace::Definite(zp(col_w())), gpui::AvailableSpace::MaxContent);
                 f32::from(blocks.layout_as_root(space, window, cx).height) / z
             };
             let room = self.ink_room_after(bottom);
@@ -8046,7 +8059,7 @@ impl Render for Pad {
         if let Some(c) = self.comment.as_ref().filter(|c| c.at.block == INK_BLOCK) {
             if let Some(g) = self.ink_groups.iter().find(|g| g.key as usize == c.at.item) {
                 root = root.child(
-                    div().absolute().left(px(col_left)).top(px((g.rect.y + g.rect.h + 18.0 - scroll) * z)).w(zp(COL_W)).child(self.comment_box(c)),
+                    div().absolute().left(px(col_left)).top(px((g.rect.y + g.rect.h + 18.0 - scroll) * z)).w(zp(col_w())).child(self.comment_box(c)),
                 );
             }
         }
