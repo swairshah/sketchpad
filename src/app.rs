@@ -454,6 +454,9 @@ pub struct Pad {
     jev_pending: Option<String>,
     /// The timeline being rewritten from the conversation: its request, and how many turns it was given.
     timeline_pending: Option<(String, usize)>,
+    /// After a text size change, for a few frames while the layout settles: the block that was mid-screen,
+    /// how far into it (past 1: screen px below it), the screen y it was at, and frames left.
+    keep_view: Option<(usize, f32, f32, u8)>,
     pen_new_ink: bool,
     pen_lift_at: Option<Instant>,
     last_jev: Option<Instant>,
@@ -753,6 +756,7 @@ impl Pad {
             jev_note: None,
             jev_pending: None,
             timeline_pending: None,
+            keep_view: None,
             pen_new_ink: false,
             pen_lift_at: None,
             last_jev: None,
@@ -4557,6 +4561,15 @@ impl Pad {
     // ------------------------------------------------------------- config
 
     fn set_text_scale(&mut self, scale: f32) {
+        // What's in the middle of the screen stays there while the text rewraps at the new size.
+        let fy = (self.viewport.1 - STATUS_H) / 2.0;
+        let y = self.scroll + fy / self.zoom;
+        let blocks = self.measured.borrow().blocks.clone();
+        let at = blocks.iter().rposition(|(top, _)| *top <= y).map(|i| {
+            let (top, h) = blocks[i];
+            (i, if y < top + h { (y - top) / h.max(1.0) } else { 1.0 + (y - top - h) * self.zoom })
+        });
+        self.keep_view = at.map(|(i, frac)| (i, frac, fy, 4));
         self.text_scale = scale.clamp(0.6, 2.0);
         save_setting("text_scale", json!(self.text_scale));
     }
@@ -7796,6 +7809,18 @@ impl Render for Pad {
         // Bigger text wraps in a narrower column, inside the same margins.
         let room = (vw - 2.0 * margin) / self.zoom;
         COL.with(|c| c.set(room.clamp(COL_W * 0.4, COL_W)));
+        if let Some((i, frac, fy, left)) = self.keep_view.take() {
+            if let Some(&(top, h)) = self.measured.borrow().blocks.get(i) {
+                let y = if frac <= 1.0 { top + frac * h } else { top + h + (frac - 1.0) / self.zoom };
+                self.scroll = (y - fy / self.zoom).max(0.0);
+                self.scroll_target = None;
+                self.momentum = 0.0;
+            }
+            if left > 1 {
+                self.keep_view = Some((i, frac, fy, left - 1));
+                window.request_animation_frame();
+            }
+        }
         self.scale = window.scale_factor();
         // Pages the book no longer shows give their GPU textures back.
         if let Some(b) = self.book.as_mut() {
