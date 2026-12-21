@@ -3672,6 +3672,22 @@ impl Pad {
             cx.notify();
             return;
         }
+        // The leader (the key beside the space, Super here; Alt works too), in any mode:
+        // [ / ] the notebook / the side panel (] brings the panel out if it is away),
+        // b the notebooks list on the left, / the side panel on the right.
+        let leader = (m.platform || m.alt) && !m.control;
+        if leader && matches!(ks.key.as_str(), "[" | "]" | "b" | "/") {
+            match ks.key.as_str() {
+                "[" => self.focus_side(false),
+                "]" if self.side_open() => self.focus_side(true),
+                "b" => self.toggle_notebooks(),
+                "/" if self.side_open() => self.close_side(),
+                _ if self.code.is_some() || self.book.is_some() || self.nb.skills.is_some() => self.open_side(true),
+                _ => self.toast("Nothing in the side panel yet (:book, :code)"),
+            }
+            cx.notify();
+            return;
+        }
         // ctrl+o: the notebooks.
         if m.control && ks.key == "o" {
             self.toggle_notebooks();
@@ -3681,20 +3697,6 @@ impl Pad {
         if self.notebooks.is_some() {
             let key = vim::Key { key: if ks.key_char.as_deref() == Some("G") { "G".into() } else { ks.key.clone() }, ..key };
             self.notebooks_key(&key);
-            cx.notify();
-            return;
-        }
-        // alt+[ / alt+]: the notebook (left) / the side panel (right), in any mode; ] brings the panel out if it is away.
-        if m.alt && !m.control && (ks.key == "[" || ks.key == "]") {
-            if ks.key == "[" {
-                self.focus_side(false);
-            } else if self.side_open() {
-                self.focus_side(true);
-            } else if self.code.is_some() || self.book.is_some() || self.nb.skills.is_some() {
-                self.open_side(true);
-            } else {
-                self.toast("Nothing in the side panel yet (:book, :code)");
-            }
             cx.notify();
             return;
         }
