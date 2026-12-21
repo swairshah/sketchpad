@@ -7786,12 +7786,15 @@ impl Render for Pad {
         // A narrow window shows the whole notebook smaller instead of cropping it,
         // so handwriting stays where it was written relative to the text.
         // The column keeps clear margins (the rail, the notebooks button) however narrow the notebook gets: it shrinks first.
-        let fit = ((self.viewport.0 - 2.0 * NB_MARGIN) / COL_W).min((self.viewport.0 - 70.0) / (COL_W + 140.0));
+        // Margins in proportion to the notebook's width: wide enough to clear the timeline at the right edge,
+        // never the full NB_MARGIN when the notebook is narrow.
+        let vw = self.viewport.0;
+        let margin = (vw * 0.06).clamp(48.0, NB_MARGIN);
+        let fit = (vw - 2.0 * margin) / COL_W;
         self.zoom = fit.clamp(MIN_ZOOM, 1.0) * self.text_scale;
         ZOOM.with(|z| z.set(self.zoom));
-        // Keep the margins (and the timeline's gutter): bigger text wraps in a narrower column.
-        let vw = self.viewport.0;
-        let room = ((vw - 2.0 * NB_MARGIN) / self.zoom).min((vw - 70.0) / self.zoom - 140.0);
+        // Bigger text wraps in a narrower column, inside the same margins.
+        let room = (vw - 2.0 * margin) / self.zoom;
         COL.with(|c| c.set(room.clamp(COL_W * 0.4, COL_W)));
         self.scale = window.scale_factor();
         // Pages the book no longer shows give their GPU textures back.
