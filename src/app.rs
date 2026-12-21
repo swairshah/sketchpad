@@ -2661,8 +2661,10 @@ impl Pad {
             Some(parts) if matches!(parts.last(), Some(Part::Space { .. })) => return,
             _ => {}
         }
-        let room = self.ink_room() + BLOCK_GAP - 10.0;
-        if room > 4.0 {
+        // Only when there is handwriting to make room for: otherwise each tool call would get a gap.
+        let ink = self.ink_room();
+        let room = ink + BLOCK_GAP - 10.0;
+        if ink > 0.0 && room > 4.0 {
             if let Some(parts) = self.nb.open_agent() {
                 parts.push(Part::Space { height: room });
             }
@@ -6429,19 +6431,21 @@ impl Pad {
                             }
                             content = content.child(prose);
                         }
+                        Part::Space { .. } if in_tool_run(parts, pi) => {}
                         Part::Space { height } => {
                             content = content.child(div().h(zp(*height - 10.0).max(zp(0.0))));
                         }
                         Part::Tool { .. } => {
                             // A run of tool calls is one drum: render it at its first call.
-                            if pi > 0 && matches!(parts[pi - 1], Part::Tool { .. }) {
+                            if parts[..pi].iter().rev().find(|p| !thin_space(p)).is_some_and(|p| matches!(p, Part::Tool { .. })) {
                                 continue;
                             }
-                            let run: Vec<(&str, &str)> = parts[pi..]
+                            let span = parts[pi..].iter().take_while(|p| thin_space(p) || matches!(p, Part::Tool { .. })).count();
+                            let run: Vec<(&str, &str)> = parts[pi..pi + span]
                                 .iter()
-                                .map_while(|p| if let Part::Tool { name, summary } = p { Some((name.as_str(), summary.as_str())) } else { None })
+                                .filter_map(|p| if let Part::Tool { name, summary } = p { Some((name.as_str(), summary.as_str())) } else { None })
                                 .collect();
-                            let live = streaming && pi + run.len() == n_parts;
+                            let live = streaming && pi + span == n_parts;
                             content = content.child(self.tool_run(i, pi, &run, live));
                         }
                         Part::Sketch { strokes, labels, height } => {
@@ -7287,7 +7291,38 @@ impl Pad {
 
     /// One tool call: what was done, and on what (one line, cut with an ellipsis).
     fn tool_row(name: &str, summary: &str) -> gpui::Div {
-        let verb = match name {
+        let verb = tool_verb(name);
+        // Mono: 0.6 em per char, after a verb up to "Edited" wide.
+        let fits = ((col_w() - EDITOR_GUTTER - 110.0) / (12.5 * 0.6)) as usize;
+        let line = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = if line.chars().count() > fits { format!("{}…", line.chars().take(fits.saturating_sub(1)).collect::<String>()) } else { line };
+        div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .h(zp(TOOL_ROW))
+            .gap(zp(8.0))
+            .text_size(zp(13.0))
+            .child(div().flex_none().text_color(rgb(p().ink2)).child(verb.to_owned()))
+            .child(div().flex_1().min_w_0().truncate().font_family(mono()).text_size(zp(12.5)).text_color(rgb(p().muted)).child(line))
+    }
+}
+
+/// A gap a reply left for handwriting that isn't there (16 px, from before gaps needed ink): it doesn't
+/// break a run of tool calls.
+fn thin_space(p: &Part) -> bool {
+    matches!(p, Part::Space { height } if *height <= BLOCK_GAP - 10.0 + 0.5)
+}
+
+/// Whether part `i` (a thin gap) sits between two tool calls of one run.
+fn in_tool_run(parts: &[Part], i: usize) -> bool {
+    let tool = |p: Option<&Part>| matches!(p, Some(Part::Tool { .. }));
+    thin_space(&parts[i]) && tool(parts[..i].iter().rev().find(|p| !thin_space(p))) && tool(parts[i + 1..].iter().find(|p| !thin_space(p)))
+}
+
+/// What a tool call did, as a verb ("Ran", "Read").
+fn tool_verb(name: &str) -> &str {
+    match name {
             "bash" => "Ran",
             "read" | "browser_read" => "Read",
             "browser_search" => "Searched",
@@ -7309,21 +7344,46 @@ impl Pad {
             "book_goto" => "Turned to",
             "code_edit" => "Edited code",
             other => other,
-        };
-        // Mono: 0.6 em per char, after a verb up to "Edited" wide.
-        let fits = ((col_w() - EDITOR_GUTTER - 110.0) / (12.5 * 0.6)) as usize;
-        let line = summary.split_whitespace().collect::<Vec<_>>().join(" ");
-        let line = if line.chars().count() > fits { format!("{}…", line.chars().take(fits.saturating_sub(1)).collect::<String>()) } else { line };
-        div()
-            .flex()
-            .items_center()
-            .min_w_0()
-            .h(zp(TOOL_ROW))
-            .gap(zp(8.0))
-            .text_size(zp(13.0))
-            .child(div().flex_none().text_color(rgb(p().ink2)).child(verb.to_owned()))
-            .child(div().flex_1().min_w_0().truncate().font_family(mono()).text_size(zp(12.5)).text_color(rgb(p().muted)).child(line))
     }
+}
+
+/// A finished run of tool calls in one line: "Edited code, ran 2 commands, read 3 files".
+fn tool_summary(names: &[&str]) -> String {
+    // What each call did, as (verb, (noun, nouns)): calls that did the same thing count together.
+    let kind = |name: &str| -> (String, Option<(&'static str, &'static str)>) {
+        let noun = match name {
+            "bash" => Some(("command", "commands")),
+            "read" | "code_read" | "write" | "edit" => Some(("file", "files")),
+            "browser_read" | "browser_open" => Some(("page", "pages")),
+            "browser_search" => Some(("search", "searches")),
+            _ => None,
+        };
+        let verb = tool_verb(name).to_lowercase();
+        let verb = if noun.is_some() { verb.trim_end_matches(" code").to_owned() } else { verb };
+        (verb, noun)
+    };
+    let mut counts: Vec<((String, Option<(&str, &str)>), usize)> = Vec::new();
+    for name in names {
+        let k = kind(name);
+        match counts.iter_mut().find(|(c, _)| *c == k) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((k, 1)),
+        }
+    }
+    let text = counts
+        .iter()
+        .map(|((verb, noun), n)| match noun {
+            Some((one, many)) => format!("{verb} {n} {}", if *n == 1 { one } else { many }),
+            None if *n == 1 => verb.clone(),
+            None => format!("{verb} ×{n}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+}
+
+impl Pad {
 
     /// A reply's run of tool calls as a drum one line tall. While the agent works, each new call rolls
     /// in from below as the last rolls away; afterwards the last call shows, and a tap rolls the whole
@@ -7382,6 +7442,18 @@ impl Pad {
                     el.h(zp(TOOL_ROW * (from + (to - from) * ease(t))))
                 })
                 .into_any_element(),
+            // Shut: one line for the whole run, what it did.
+            _ if n > 1 && !open => div()
+                .flex_1()
+                .min_w_0()
+                .h(zp(TOOL_ROW))
+                .flex()
+                .items_center()
+                .truncate()
+                .text_size(zp(13.0))
+                .text_color(rgb(p().ink2))
+                .child(tool_summary(&run.iter().map(|r| r.0).collect::<Vec<_>>()))
+                .into_any_element(),
             _ => drum.h(zp(TOOL_ROW * to)).child(list.top(zp(TOOL_ROW * (to - n as f32)))).into_any_element(),
         };
         let more = (n > 1).then(|| {
@@ -7394,7 +7466,7 @@ impl Pad {
                 .font_family(mono())
                 .text_size(zp(11.0))
                 .text_color(rgb(p().faint))
-                .child(if open { "▾".to_owned() } else { format!("+{}  ▸", n - 1) })
+                .child(if open { "▾" } else { "▸" })
         });
         div()
             .relative()
@@ -8746,6 +8818,17 @@ impl Render for Pad {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_finished_run_of_tools_reads_as_one_line() {
+        assert_eq!(super::tool_summary(&["code_edit", "bash", "bash"]), "Edited code, ran 2 commands");
+        assert_eq!(super::tool_summary(&["read", "code_read", "skill"]), "Read 2 files, using skill");
+        let gap = super::Part::Space { height: 16.0 };
+        let tool = || super::Part::Tool { name: "bash".into(), summary: String::new() };
+        let parts = vec![tool(), gap.clone(), tool(), gap.clone(), super::Part::Text("done".into())];
+        assert!(super::in_tool_run(&parts, 1));
+        assert!(!super::in_tool_run(&parts, 3));
+    }
     use super::*;
 
     #[test]
