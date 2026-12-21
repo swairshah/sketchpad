@@ -5945,18 +5945,22 @@ fn md_blocks(blocks: &[Md], depth: usize) -> Vec<AnyElement> {
                     div().child(StyledText::new(text).with_runs(runs)).into_any_element()
                 }))
                 .into_any_element(),
-            Md::Svg { path, width, height } => div()
-                .flex()
-                .child(
-                    div()
-                        .p(zp(12.0))
-                        .rounded(zp(10.0))
-                        .bg(rgb(p().surface))
-                        .border_1()
-                        .border_color(rgb(p().rule))
-                        .child(img(path.clone()).w(zp(*width)).h(zp(*height))),
-                )
-                .into_any_element(),
+            Md::Svg { path, width, height } => {
+                // Shrunk to fit the column (narrower when the text is large or the side panel wide).
+                let k = ((col_w() - 26.0) / width.max(1.0)).min(1.0);
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .p(zp(12.0))
+                            .rounded(zp(10.0))
+                            .bg(rgb(p().surface))
+                            .border_1()
+                            .border_color(rgb(p().rule))
+                            .child(img(path.clone()).w(zp(width * k)).h(zp(height * k))),
+                    )
+                    .into_any_element()
+            }
             Md::Pending(text) => div()
                 .font_family(serif())
                 .italic()
@@ -6439,7 +6443,8 @@ impl Pad {
                             content = content.child(self.tool_run(i, pi, &run, live));
                         }
                         Part::Sketch { strokes, labels, height } => {
-                            let z = self.zoom;
+                            // Drawn SKETCH_W wide: shrunk with the column when it is narrower.
+                            let z = self.zoom * (col_w() / SKETCH_W).min(1.0);
                             let mut drawn: Vec<Stroke> = strokes.clone();
                             if let Some(a) = self.anims.front() {
                                 if matches!(a.target, Target::Sketch(b, p) if b == i && p == pi) {
@@ -6453,8 +6458,8 @@ impl Pad {
                                 Anchor { block: i, part: pi, item: 0 },
                                 div()
                                     .relative()
-                                    .w(zp(SKETCH_W))
-                                    .h(zp(*height))
+                                    .w(px(SKETCH_W * z))
+                                    .h(px(*height * z))
                                     .child(
                                         canvas(
                                             |_, _, _| {},
