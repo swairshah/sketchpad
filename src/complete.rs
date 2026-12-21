@@ -13,6 +13,8 @@ pub enum Arg {
     Path(&'static [&'static str]),
     /// One of these words.
     Words(&'static [&'static str]),
+    /// One of these words, or a path as `Path`.
+    WordsOrPath(&'static [&'static str], &'static [&'static str]),
 }
 
 pub struct Cmd {
@@ -29,12 +31,14 @@ const fn path(name: &'static str, ext: &'static [&'static str]) -> Cmd {
 }
 
 const PDF: &[&str] = &["pdf"];
+/// `:book` takes a PDF, or how its pages look.
+const BOOK: Cmd = Cmd { name: "book", arg: Arg::WordsOrPath(&["auto", "dark", "light", "notrim", "trim", "zoom"], PDF) };
 const ANY: &[&str] = &[];
 
 /// The composer's commands (see `Pad::ex_command` and vim's own).
 pub const NOTEBOOK: &[Cmd] = &[
     c("auto"),
-    path("book", PDF),
+    BOOK,
     c("clear"),
     path("code", ANY),
     c("config"),
@@ -58,7 +62,7 @@ pub const NOTEBOOK: &[Cmd] = &[
 
 /// The code editor's (see `Pad::code_command`).
 pub const CODE: &[Cmd] = &[
-    path("book", PDF),
+    BOOK,
     path("e", ANY),
     path("edit", ANY),
     c("inkclear"),
@@ -74,7 +78,7 @@ pub const CODE: &[Cmd] = &[
 ];
 
 /// The side panel's (see `Pad::side_key`).
-pub const SIDE: &[Cmd] = &[path("book", PDF), c("code"), c("list"), c("progress"), c("q"), c("qa")];
+pub const SIDE: &[Cmd] = &[BOOK, c("code"), c("list"), c("progress"), c("q"), c("qa")];
 
 /// Tab presses in a row on one command line: the lines they go through, and which is in.
 pub struct Cycle {
@@ -134,6 +138,16 @@ pub fn candidates(line: &str, cmds: &[Cmd], dir: &Path) -> Vec<String> {
         Arg::None => Vec::new(),
         Arg::Words(words) => words.iter().filter(|w| w.starts_with(rest)).map(|w| format!("{name} {w}")).collect(),
         Arg::Path(ext) => paths(rest, ext, dir).into_iter().map(|p| format!("{name} {p}")).collect(),
+        Arg::WordsOrPath(words, ext) => {
+            // words first (only before anything that looks like a path)
+            let mut out: Vec<String> = if rest.contains('/') || rest.starts_with('~') || rest.starts_with('.') {
+                Vec::new()
+            } else {
+                words.iter().filter(|w| w.starts_with(rest)).map(|w| format!("{name} {w}")).collect()
+            };
+            out.extend(paths(rest, ext, dir).into_iter().map(|p| format!("{name} {p}")));
+            out
+        }
     }
 }
 
@@ -206,6 +220,7 @@ mod tests {
         tab(&mut line, &mut cycle, NOTEBOOK, &dir, true);
         assert_eq!(line, "list");
         assert_eq!(cycle.as_ref().unwrap().labels(), ["light", "list"]);
+        assert_eq!(candidates("book d", SIDE, &dir)[0], "book dark");
     }
 
     #[test]

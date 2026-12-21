@@ -80,14 +80,20 @@ fn pdf_title(pdf: &Path) -> Option<String> {
     (!title.is_empty()).then(|| title.to_owned())
 }
 
-/// Render page `page0` (0-based) at `w`×`h` pixels, as RGB rows.
-fn render_rgb(pdf: &Path, page0: usize, w: u32, h: u32) -> Option<(u32, u32, Vec<u8>)> {
+/// Render the part `crop` (points) of page `page0` (0-based) of a page `size` points big, at
+/// `w`×`h` pixels, as RGB rows.
+fn render_rgb(pdf: &Path, page0: usize, w: u32, h: u32, crop: [f32; 4], size: (f32, f32)) -> Option<(u32, u32, Vec<u8>)> {
     let n = (page0 + 1).to_string();
+    // the whole page at the scale that makes the crop w wide, then just the crop out of it
+    let k = w as f32 / (crop[2] - crop[0]).max(1.0);
+    let (fw, fh) = ((size.0 * k).round() as u32, (size.1 * k).round() as u32);
+    let (x, y) = ((crop[0] * k).round() as u32, (crop[1] * k).round() as u32);
     // low priority: rendering ahead must never steal frames from the notebook
     let out = Command::new("nice")
         .args(["-n", "15", "pdftoppm"])
         .args(["-f", &n, "-l", &n, "-aa", "yes", "-aaVector", "yes"])
-        .args(["-scale-to-x", &w.to_string(), "-scale-to-y", &h.to_string()])
+        .args(["-scale-to-x", &fw.to_string(), "-scale-to-y", &fh.to_string()])
+        .args(["-x", &x.to_string(), "-y", &y.to_string(), "-W", &w.to_string(), "-H", &h.to_string()])
         .arg(pdf)
         .output()
         .ok()?;
@@ -120,6 +126,198 @@ fn parse_ppm(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let (w, h): (u32, u32) = (fields[1].parse().ok()?, fields[2].parse().ok()?);
     let pixels = data.get(i + 1..i + 1 + (w * h * 3) as usize)?;
     Some((w, h, pixels.to_vec()))
+}
+
+// ----------------------------------------------------------------------------------- dark pages
+
+/// How the pages look: as printed, by lamplight (charcoal paper, cream print), or as the notebook is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Auto,
+    Light,
+    Dark,
+}
+
+impl Look {
+    pub fn parse(s: &str) -> Option<Look> {
+        match s {
+            "auto" | "system" | "theme" => Some(Look::Auto),
+            "light" | "day" | "paper" => Some(Look::Light),
+            "dark" | "night" | "lamp" => Some(Look::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Look::Auto => "auto",
+            Look::Light => "light",
+            Look::Dark => "dark",
+        }
+    }
+
+    /// The next one, for the button that goes through them.
+    pub fn next(self) -> Look {
+        match self {
+            Look::Auto => Look::Dark,
+            Look::Dark => Look::Light,
+            Look::Light => Look::Auto,
+        }
+    }
+
+    /// Dark pages, given whether the notebook is dark.
+    pub fn dark(self, notebook_dark: bool) -> bool {
+        match self {
+            Look::Auto => notebook_dark,
+            Look::Light => false,
+            Look::Dark => true,
+        }
+    }
+}
+
+/// The dark notebook's paper and ink (theme.rs's DARK palette, as papier's lamplight).
+pub const DARK_PAPER: u32 = 0x1e1c19;
+const CREAM: u32 = 0xe6dfd2;
+
+fn rgb3(c: u32) -> [f32; 3] {
+    [(c >> 16 & 0xff) as f32, (c >> 8 & 0xff) as f32, (c & 0xff) as f32]
+}
+
+/// Where a page's pictures are (pixel boxes [x0, y0, x1, y1]), so dark mode can leave them alone (from
+/// papier's ink.rs). Text is mostly paper with thin dark glyphs; photos are dense in mid-tones;
+/// engravings and halftones are dense in ink. Cells are classified and smoothed, connected cells become
+/// boxes, boxes that touch or nearly touch merge, and each box is tightened to where its content starts.
+fn pictures(rgb: &[u8], w: u32, h: u32) -> Vec<[u32; 4]> {
+    // cells keep about the same size on the page at any render width
+    let cell = ((24.0 * w as f32 / 1404.0 * 1.6).round() as u32).max(8);
+    let (cols, rows) = (w.div_ceil(cell) as usize, h.div_ceil(cell) as usize);
+    let luma_at = |x: u32, y: u32| {
+        let i = ((y * w + x) * 3) as usize;
+        (rgb[i] as u32 * 299 + rgb[i + 1] as u32 * 587 + rgb[i + 2] as u32 * 114) / 1000
+    };
+    let mut raw = vec![false; cols * rows];
+    for r in 0..rows {
+        for c in 0..cols {
+            let (mut mid, mut ink, mut paper, mut n) = (0u32, 0u32, 0u32, 0u32);
+            for y in (r as u32 * cell..((r as u32 + 1) * cell).min(h)).step_by(2) {
+                for x in (c as u32 * cell..((c as u32 + 1) * cell).min(w)).step_by(2) {
+                    let i = ((y * w + x) * 3) as usize;
+                    let (pr, pg, pb) = (rgb[i] as i32, rgb[i + 1] as i32, rgb[i + 2] as i32);
+                    let l = (pr * 299 + pg * 587 + pb * 114) / 1000;
+                    let chroma = pr.max(pg).max(pb) - pr.min(pg).min(pb);
+                    if chroma > 40 || (50..=205).contains(&l) {
+                        mid += 1;
+                    } else if l < 50 {
+                        ink += 1;
+                    } else {
+                        paper += 1;
+                    }
+                    n += 1;
+                }
+            }
+            let n = n.max(1) as f32;
+            raw[r * cols + c] = (mid as f32 / n > 0.30 && (paper as f32 / n) < 0.40) || ink as f32 / n > 0.45;
+        }
+    }
+    let at = |m: &Vec<bool>, r: isize, c: isize| r >= 0 && c >= 0 && (r as usize) < rows && (c as usize) < cols && m[r as usize * cols + c as usize];
+    let mut cells = vec![false; cols * rows];
+    for r in 0..rows as isize {
+        for c in 0..cols as isize {
+            let votes = (-1..=1).flat_map(|dr| (-1..=1).map(move |dc| (dr, dc))).filter(|(dr, dc)| at(&raw, r + dr, c + dc)).count();
+            cells[r as usize * cols + c as usize] = at(&raw, r, c) && votes >= 4 || votes >= 6;
+        }
+    }
+    let mut seen = vec![false; cols * rows];
+    let mut boxes: Vec<[usize; 4]> = Vec::new();
+    for start in 0..cols * rows {
+        if !cells[start] || seen[start] {
+            continue;
+        }
+        let mut stack = vec![start];
+        seen[start] = true;
+        let mut bx = [usize::MAX, usize::MAX, 0, 0];
+        while let Some(i) = stack.pop() {
+            let (r, c) = (i / cols, i % cols);
+            bx = [bx[0].min(c), bx[1].min(r), bx[2].max(c), bx[3].max(r)];
+            for dr in -1isize..=1 {
+                for dc in -1isize..=1 {
+                    let (nr, nc) = (r as isize + dr, c as isize + dc);
+                    if at(&cells, nr, nc) {
+                        let j = nr as usize * cols + nc as usize;
+                        if !seen[j] {
+                            seen[j] = true;
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+        }
+        boxes.push(bx);
+    }
+    let near = |a: &[usize; 4], b: &[usize; 4]| a[0] <= b[2] + 2 && b[0] <= a[2] + 2 && a[1] <= b[3] + 2 && b[1] <= a[3] + 2;
+    loop {
+        let mut merged = false;
+        'outer: for i in 0..boxes.len() {
+            for j in i + 1..boxes.len() {
+                if near(&boxes[i], &boxes[j]) {
+                    let b = boxes.remove(j);
+                    let a = &mut boxes[i];
+                    *a = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+        if !merged {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    for b in boxes {
+        let (bw, bh) = (b[2] - b[0] + 1, b[3] - b[1] + 1);
+        if bw < 3 || bh < 3 || bw * bh < 12 {
+            continue; // a stray dense glyph cluster, not a figure
+        }
+        let x0 = (b[0].saturating_sub(1) as u32) * cell;
+        let y0 = (b[1].saturating_sub(1) as u32) * cell;
+        let x1 = ((b[2] as u32 + 2) * cell).min(w);
+        let y1 = ((b[3] as u32 + 2) * cell).min(h);
+        let mut t = [u32::MAX, u32::MAX, 0, 0];
+        for y in (y0..y1).step_by(2) {
+            for x in (x0..x1).step_by(2) {
+                if luma_at(x, y) < 232 {
+                    t = [t[0].min(x), t[1].min(y), (t[2]).max(x + 2), t[3].max(y + 2)];
+                }
+            }
+        }
+        if t[0] < t[2] && t[1] < t[3] {
+            out.push([t[0], t[1], t[2].min(w), t[3].min(h)]);
+        }
+    }
+    out
+}
+
+/// A page render by lamplight: lightness becomes charcoal -> cream (a reader's night mode), neutral so
+/// print stays legible; pictures keep their look, only dimmed so they don't glare.
+fn to_dark(rgb: &mut [u8], w: u32, h: u32) {
+    let pics = pictures(rgb, w, h);
+    let (paper, cream) = (rgb3(DARK_PAPER), rgb3(CREAM));
+    for (i, px) in rgb.chunks_exact_mut(3).enumerate() {
+        let (x, y) = (i as u32 % w, i as u32 / w);
+        if pics.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]) {
+            for c in px.iter_mut() {
+                *c = (*c as f32 * 0.82) as u8;
+            }
+            continue;
+        }
+        let l = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
+        let d = (1.0 - l / 255.0).clamp(0.0, 1.0);
+        // ease the midtones so text stays crisp but not glaring
+        let d = d.powf(0.9) * 0.92;
+        for c in 0..3 {
+            px[c] = (paper[c] + (cream[c] - paper[c]) * d) as u8;
+        }
+    }
 }
 
 /// A printed word on a page: its text and box (points from the page's top-left), and which line it is on.
@@ -345,7 +543,7 @@ struct Visit {
 }
 
 /// What a book keeps between runs, beside the PDF's path (one file per book, whichever notebook is open).
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct State {
     #[serde(default)]
     scroll: f32,
@@ -360,6 +558,72 @@ struct State {
     told_at: f64,
     #[serde(default)]
     prev_told_at: f64,
+    /// Show only where the print is (margins trimmed), and how far zoomed in.
+    #[serde(default = "yes")]
+    trim: bool,
+    #[serde(default = "one")]
+    zoom: f32,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+impl Default for State {
+    fn default() -> Self {
+        serde_json::from_str("{}").unwrap()
+    }
+}
+
+/// Where the print is on the book's pages, for left and right pages (index parity) apart, as fractions
+/// of the page [x0, y0, x1, y1]: the words' boxes over a run of pages from its middle, a little padded.
+/// None when too little text was found to tell.
+fn find_crops(pdf: &Path, sizes: &[(f32, f32)]) -> Option<[[f32; 4]; 2]> {
+    let n = sizes.len();
+    let (from, to) = if n > 60 { (n / 5, n / 5 + 40) } else { (0, n - 1) };
+    let out = Command::new("pdftotext").args(["-bbox", "-f", &(from + 1).to_string(), "-l", &(to + 1).to_string()]).arg(pdf).arg("-").output().ok()?;
+    let xml = String::from_utf8_lossy(&out.stdout);
+    let mut boxes: [Vec<[f32; 4]>; 2] = [Vec::new(), Vec::new()];
+    for (i, page) in xml.split("<page ").skip(1).enumerate() {
+        let p = from + i;
+        let Some(&(w, h)) = sizes.get(p) else { break };
+        for word in parse_bbox(page) {
+            let r = [word.r[0] / w, word.r[1] / h, word.r[2] / w, word.r[3] / h];
+            // marks right at the page's edge (crop marks, bleed) are not the print
+            if r[0] > 0.015 && r[1] > 0.015 && r[2] < 0.985 && r[3] < 0.985 {
+                boxes[p % 2].push(r);
+            }
+        }
+    }
+    let crop = |b: &mut Vec<[f32; 4]>| -> Option<[f32; 4]> {
+        if b.len() < 40 {
+            return None;
+        }
+        // the outermost print of all: a hanging section number must not be cut off
+        let pick = |b: &mut Vec<[f32; 4]>, k: usize, hi: bool| {
+            let v = b.iter().map(|r| r[k]);
+            if hi { v.fold(0.0f32, f32::max) } else { v.fold(1.0f32, f32::min) }
+        };
+        let (pad_x, pad_y) = (0.035, 0.025);
+        let r = [
+            (pick(b, 0, false) - pad_x).max(0.0),
+            (pick(b, 1, false) - pad_y).max(0.0),
+            (pick(b, 2, true) + pad_x).min(1.0),
+            (pick(b, 3, true) + pad_y).min(1.0),
+        ];
+        (r[2] - r[0] > 0.3 && r[3] - r[1] > 0.3).then_some(r)
+    };
+    let even = crop(&mut boxes[0]);
+    let odd = crop(&mut boxes[1]);
+    match (even, odd) {
+        (Some(e), Some(o)) => Some([e, o]),
+        (Some(c), None) | (None, Some(c)) => Some([c, c]),
+        _ => None,
+    }
 }
 
 fn state_path(pdf: &Path) -> PathBuf {
@@ -374,12 +638,13 @@ fn state_path(pdf: &Path) -> PathBuf {
 // ----------------------------------------------------------------------------------- background work
 
 enum Job {
-    Render { page: usize, w: u32, h: u32 },
+    /// The part `crop` (points) of a page, `w`×`h` pixels.
+    Render { page: usize, w: u32, h: u32, dark: bool, crop: [f32; 4], size: (f32, f32) },
     Text { page: usize },
 }
 
 enum Done {
-    Image { page: usize, w: u32, h: u32, bgra: Vec<u8> },
+    Image { page: usize, w: u32, h: u32, dark: bool, bgra: Vec<u8> },
     Text { page: usize, words: Vec<Word> },
     Failed { page: usize },
 }
@@ -404,13 +669,16 @@ fn spawn_worker(pdf: PathBuf, queue: Queue, done: Sender<Done>) {
                 }
             };
             let out = match job {
-                Job::Render { page, w, h } => match render_rgb(&pdf, page, w, h) {
-                    Some((w, h, rgb)) => {
+                Job::Render { page, w, h, dark, crop, size } => match render_rgb(&pdf, page, w, h, crop, size) {
+                    Some((w, h, mut rgb)) => {
+                        if dark {
+                            to_dark(&mut rgb, w, h);
+                        }
                         let mut bgra = Vec::with_capacity((w * h * 4) as usize);
                         for p in rgb.chunks_exact(3) {
                             bgra.extend_from_slice(&[p[2], p[1], p[0], 255]);
                         }
-                        Done::Image { page, w, h, bgra }
+                        Done::Image { page, w, h, dark, bgra }
                     }
                     None => Done::Failed { page },
                 },
@@ -430,12 +698,14 @@ fn spawn_worker(pdf: PathBuf, queue: Queue, done: Sender<Done>) {
 pub struct View {
     pub body: Rect,
     pub sf: f32,
+    /// The reader's zoom (1: a page fills the width).
+    pub zoom: f32,
 }
 
 impl View {
     /// Window px per unit.
     pub fn s(&self) -> f32 {
-        (self.body.w - 2.0 * MARGIN).max(40.0) / UNIT_W
+        (self.body.w - 2.0 * MARGIN).max(40.0) / UNIT_W * self.zoom
     }
 
     /// The body's height in units.
@@ -476,6 +746,7 @@ pub struct Scene {
     marks: Vec<(Rect, f32)>,
     live: Option<(Vec<(f32, f32)>, f32, bool)>,
     sf: f32,
+    dark: bool,
 }
 
 /// A note beside a mark: where (window px) and what.
@@ -498,7 +769,14 @@ pub struct Reader {
     pub scroll: f32,
     target: Option<f32>,
     momentum: f32,
-    images: HashMap<usize, (u32, Arc<RenderImage>)>,
+    /// Each page's render: its width and whether it is dark.
+    images: HashMap<usize, (u32, bool, Arc<RenderImage>)>,
+    /// The pages are shown dark (set by the panel from the look and the notebook's theme).
+    pub dark: bool,
+    /// Where the print is (see find_crops), once found; how far scrolled sideways when zoomed (units).
+    crops: Option<[[f32; 4]; 2]>,
+    crops_rx: Option<Receiver<Option<[[f32; 4]; 2]>>>,
+    scroll_x: f32,
     /// GPU images no longer needed: the window lets go of them on its next frame.
     pub retired: Vec<Arc<RenderImage>>,
     asked: HashSet<usize>,
@@ -532,28 +810,31 @@ impl Reader {
         }
         let sizes = page_sizes(&path).ok_or_else(|| format!("cannot read {} (is poppler installed?)", path.display()))?;
         let title = pdf_title(&path).unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-        let mut tops = Vec::with_capacity(sizes.len());
-        let mut y = 0.0;
-        for &(w, h) in &sizes {
-            tops.push(y);
-            y += UNIT_W * h / w.max(1.0) + GAP;
-        }
         let state: State = std::fs::read_to_string(state_path(&path)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let queue: Queue = Arc::new((Mutex::new((VecDeque::new(), false)), Condvar::new()));
         let (tx, done) = channel();
         spawn_worker(path.clone(), queue.clone(), tx);
+        let (ctx, crx) = channel();
+        let (p, sz) = (path.clone(), sizes.clone());
+        std::thread::spawn(move || {
+            let _ = ctx.send(find_crops(&p, &sz));
+        });
         let scroll = state.scroll;
-        Ok(Self {
+        let mut reader = Self {
             path,
             title,
             sizes,
-            tops,
-            total: y,
+            tops: Vec::new(),
+            total: 0.0,
             state,
             scroll,
             target: None,
             momentum: 0.0,
             images: HashMap::new(),
+            dark: false,
+            crops: None,
+            crops_rx: Some(crx),
+            scroll_x: 0.0,
             retired: Vec::new(),
             asked: HashSet::new(),
             text: HashMap::new(),
@@ -566,7 +847,81 @@ impl Reader {
             current_since: now(),
             changed: None,
             last_tick: Instant::now(),
-        })
+        };
+        reader.layout();
+        Ok(reader)
+    }
+
+    /// The part of a page shown, in points: where its print is when trimmed, or all of it.
+    fn crop(&self, page: usize) -> [f32; 4] {
+        let (w, h) = self.sizes[page];
+        match self.crops.filter(|_| self.state.trim) {
+            Some(c) => {
+                let c = c[page % 2];
+                [c[0] * w, c[1] * h, c[2] * w, c[3] * h]
+            }
+            None => [0.0, 0.0, w, h],
+        }
+    }
+
+    /// Stack the pages again (the crop changed), keeping the same place in view.
+    fn layout(&mut self) {
+        let at = (!self.tops.is_empty()).then(|| {
+            let p = self.page_at(self.scroll);
+            (p, (self.scroll - self.tops[p]) / self.page_h(p))
+        });
+        self.tops.clear();
+        let mut y = 0.0;
+        for p in 0..self.pages() {
+            self.tops.push(y);
+            y += self.page_h(p) + GAP;
+        }
+        self.total = y;
+        if let Some((p, f)) = at {
+            self.scroll = self.tops[p] + f * self.page_h(p);
+            self.target = None;
+        }
+    }
+
+    pub fn trim(&self) -> bool {
+        self.state.trim
+    }
+
+    pub fn set_trim(&mut self, on: bool) {
+        self.state.trim = on;
+        self.layout();
+        // renders of the other crop are the wrong picture, not just the wrong size
+        self.asked.clear();
+        self.retired.extend(self.images.drain().map(|(_, (_, _, i))| i));
+        self.changed.get_or_insert_with(Instant::now);
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.state.zoom
+    }
+
+    /// Zoom in or out (1: a page fills the panel's width), keeping the line a third of the way down where it is.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.state.zoom = (zoom * 20.0).round().clamp(10.0, 60.0) / 20.0;
+        if self.state.zoom <= 1.0 {
+            self.scroll_x = 0.0;
+        }
+        self.changed.get_or_insert_with(Instant::now);
+    }
+
+    /// Show the pages dark (or not); pages already rendered the other way are rendered again.
+    pub fn set_dark(&mut self, dark: bool) {
+        if self.dark != dark {
+            self.dark = dark;
+            self.asked.clear();
+        }
+    }
+
+    /// Scroll sideways (window px), when zoomed past the panel's width.
+    pub fn pan_by(&mut self, view: View, dx_px: f32) {
+        let s = view.s();
+        let room = (UNIT_W - (view.body.w - 2.0 * MARGIN) / s).max(0.0);
+        self.scroll_x = (self.scroll_x + dx_px / s).clamp(0.0, room);
     }
 
     pub fn pages(&self) -> usize {
@@ -574,8 +929,14 @@ impl Reader {
     }
 
     fn page_h(&self, page: usize) -> f32 {
-        let (w, h) = self.sizes[page];
-        UNIT_W * h / w.max(1.0)
+        let c = self.crop(page);
+        UNIT_W * (c[3] - c[1]) / (c[2] - c[0]).max(1.0)
+    }
+
+    /// A height on a page (points) as a height in the column (units).
+    fn unit_y(&self, page: usize, y: f32) -> f32 {
+        let c = self.crop(page);
+        self.tops[page] + (y - c[1]) * UNIT_W / (c[2] - c[0]).max(1.0)
     }
 
     /// The page at a height in the column (units).
@@ -598,14 +959,18 @@ impl Reader {
     /// A page's rect in the window.
     fn page_rect(&self, view: View, page: usize) -> Rect {
         let s = view.s();
-        Rect::new(view.body.x + MARGIN, view.body.y + MARGIN + (self.tops[page] - self.scroll) * s, UNIT_W * s, self.page_h(page) * s)
+        let w = UNIT_W * s;
+        // narrower than the panel (zoomed out): centred; wider: scrolled sideways
+        let x = if w < view.body.w - 2.0 * MARGIN { view.body.x + (view.body.w - w) / 2.0 } else { view.body.x + MARGIN - self.scroll_x * s };
+        Rect::new(x, view.body.y + MARGIN + (self.tops[page] - self.scroll) * s, w, self.page_h(page) * s)
     }
 
     /// A rect in points on a page, in the window.
     fn to_window(&self, view: View, page: usize, r: [f32; 4]) -> Rect {
         let p = self.page_rect(view, page);
-        let k = p.w / self.sizes[page].0;
-        Rect::new(p.x + r[0] * k, p.y + r[1] * k, (r[2] - r[0]) * k, (r[3] - r[1]) * k)
+        let c = self.crop(page);
+        let k = p.w / (c[2] - c[0]).max(1.0);
+        Rect::new(p.x + (r[0] - c[0]) * k, p.y + (r[1] - c[1]) * k, (r[2] - r[0]) * k, (r[3] - r[1]) * k)
     }
 
     /// A window point on a page: which page, and where on it in points.
@@ -614,11 +979,11 @@ impl Reader {
         let uy = (y - view.body.y - MARGIN) / s + self.scroll;
         let page = page.unwrap_or_else(|| self.page_at(uy));
         let p = self.page_rect(view, page);
-        let k = self.sizes[page].0 / p.w;
-        let (px_, py) = ((x - p.x) * k, (y - p.y) * k);
-        let (w, h) = self.sizes[page];
-        let inside = px_ >= 0.0 && py >= 0.0 && px_ <= w && py <= h;
-        (inside || self.live.is_some()).then_some((page, px_.clamp(0.0, w), py.clamp(0.0, h)))
+        let c = self.crop(page);
+        let k = (c[2] - c[0]) / p.w;
+        let (px_, py) = (c[0] + (x - p.x) * k, c[1] + (y - p.y) * k);
+        let inside = px_ >= c[0] && py >= c[1] && px_ <= c[2] && py <= c[3];
+        (inside || self.live.is_some()).then_some((page, px_.clamp(c[0], c[2]), py.clamp(c[1], c[3])))
     }
 
     fn max_scroll(&self, view: View) -> f32 {
@@ -649,8 +1014,7 @@ impl Reader {
 
     /// Bring a band on a page into view (about a third of the way down) if it is not.
     fn reveal(&mut self, view: View, page: usize, r: [f32; 4]) {
-        let k = UNIT_W / self.sizes[page].0;
-        let (top, bottom) = (self.tops[page] + r[1] * k, self.tops[page] + r[3] * k);
+        let (top, bottom) = (self.unit_y(page, r[1]), self.unit_y(page, r[3]));
         let h = view.h_units();
         if top < self.scroll + 10.0 || bottom > self.scroll + h - 20.0 {
             self.momentum = 0.0;
@@ -698,13 +1062,23 @@ impl Reader {
         let dt = self.last_tick.elapsed().as_secs_f32().min(0.05);
         self.last_tick = Instant::now();
         let mut dirty = false;
+        if let Some(found) = self.crops_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.crops_rx = None;
+            self.crops = found;
+            if self.crops.is_some() && self.state.trim {
+                self.layout();
+                self.asked.clear();
+                self.retired.extend(self.images.drain().map(|(_, (_, _, i))| i));
+                dirty = true;
+            }
+        }
         for d in self.done.try_iter().collect::<Vec<_>>() {
             match d {
-                Done::Image { page, w, h, bgra } => {
+                Done::Image { page, w, h, dark, bgra } => {
                     self.asked.remove(&page);
                     if let Some(buf) = image::RgbaImage::from_raw(w, h, bgra) {
                         let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
-                        if let Some((_, old)) = self.images.insert(page, (w, img)) {
+                        if let Some((_, _, old)) = self.images.insert(page, (w, dark, img)) {
                             self.retired.push(old);
                         }
                         dirty = true;
@@ -749,11 +1123,11 @@ impl Reader {
         for page in (keep.0..=keep.1).rev().chain(a..=b) {
             let p = self.page_rect(view, page);
             let (w, h) = ((p.w * view.sf).round().max(1.0) as u32, (p.h * view.sf).round().max(1.0) as u32);
-            let have = self.images.get(&page).map(|(iw, _)| *iw);
-            let stale = have.is_none_or(|iw| (iw as f32 - w as f32).abs() > w as f32 * 0.08);
+            let have = self.images.get(&page).map(|(iw, d, _)| (*iw, *d));
+            let stale = have.is_none_or(|(iw, d)| d != self.dark || (iw as f32 - w as f32).abs() > w as f32 * 0.08);
             if stale && !self.asked.contains(&page) && w < 8192 {
                 self.asked.insert(page);
-                self.ask(Job::Render { page, w, h });
+                self.ask(Job::Render { page, w, h, dark: self.dark, crop: self.crop(page), size: self.sizes[page] });
             }
             if !self.text.contains_key(&page) && self.asked_text.insert(page) {
                 self.ask(Job::Text { page });
@@ -761,7 +1135,7 @@ impl Reader {
         }
         let far: Vec<usize> = self.images.keys().copied().filter(|&p| p + AHEAD + 2 < keep.0 || p > keep.1 + AHEAD + 2).collect();
         for p in far {
-            if let Some((_, img)) = self.images.remove(&p) {
+            if let Some((_, _, img)) = self.images.remove(&p) {
                 self.retired.push(img);
             }
         }
@@ -859,7 +1233,10 @@ impl Reader {
 
     pub fn scene(&self, view: View) -> Scene {
         let (a, b) = self.visible(view);
-        let pages = (a..=b).map(|p| (self.page_rect(view, p), self.images.get(&p).map(|(_, i)| i.clone()))).collect();
+        // a page rendered in the other look is not shown: plain paper until the right one comes
+        let pages = (a..=b)
+            .map(|p| (self.page_rect(view, p), self.images.get(&p).filter(|(_, d, _)| *d == self.dark).map(|(_, _, i)| i.clone())))
+            .collect();
         let highlights = self
             .state
             .highlights
@@ -877,14 +1254,15 @@ impl Reader {
             })
             .collect();
         let live = self.live.as_ref().filter(|l| l.pts.len() > 1).map(|l| {
-            let k = self.page_rect(view, l.page).w / self.sizes[l.page].0;
+            let c = self.crop(l.page);
+            let k = self.page_rect(view, l.page).w / (c[2] - c[0]).max(1.0);
             let pts = l.pts.iter().map(|&(x, y)| {
                 let r = self.to_window(view, l.page, [x, y, x, y]);
                 (r.x, r.y)
             });
             (pts.collect(), 11.0 * k, l.erase)
         });
-        Scene { pages, highlights, marks, live, sf: view.sf }
+        Scene { pages, highlights, marks, live, sf: view.sf, dark: self.dark }
     }
 
     /// The agent's notes beside its marks, in the window.
@@ -1113,8 +1491,7 @@ impl Reader {
                 if let Some(v) = view {
                     self.reveal(v, page, rects[0]);
                 } else {
-                    let k = UNIT_W / self.sizes[page].0;
-                    self.target = Some((self.tops[page] + rects[0][1] * k - 120.0).max(0.0));
+                    self.target = Some((self.unit_y(page, rects[0][1]) - 120.0).max(0.0));
                 }
                 let note = payload.get("note").and_then(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
                 self.marks.push(Mark { page, rects, note, born: Instant::now(), until: Instant::now() + Duration::from_secs_f32(secs) });
@@ -1130,7 +1507,7 @@ impl Reader {
     fn page_png(&self, page: usize, w: u32) -> Option<Vec<u8>> {
         let (pw, ph) = self.sizes[page];
         let h = (w as f32 * ph / pw).round() as u32;
-        let (w, h, rgb) = render_rgb(&self.path, page, w, h)?;
+        let (w, h, rgb) = render_rgb(&self.path, page, w, h, [0.0, 0.0, pw, ph], (pw, ph))?;
         let mut img = image::RgbImage::from_raw(w, h, rgb)?;
         let k = w as f32 / pw;
         for hl in self.state.highlights.iter().filter(|hl| hl.page == page) {
@@ -1167,7 +1544,7 @@ pub fn paint(scene: &Scene, window: &mut Window, edge: u32, highlight: u32, mark
     let color = |c: u32, a: f32| rgba((c << 8) | (a.clamp(0.0, 1.0) * 255.0) as u32);
     for (r, img) in &scene.pages {
         window.paint_quad(fill(rect(&Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0)), color(edge, 1.0)));
-        window.paint_quad(fill(rect(r), color(0xffffff, 1.0)));
+        window.paint_quad(fill(rect(r), color(if scene.dark { DARK_PAPER } else { 0xffffff }, 1.0)));
         if let Some(img) = img {
             // On the device pixel grid: a fractional edge makes the sampler smear text (see papier).
             let sf = scene.sf.max(0.5);
@@ -1179,8 +1556,9 @@ pub fn paint(scene: &Scene, window: &mut Window, edge: u32, highlight: u32, mark
             let _ = window.paint_image(b, Default::default(), img.clone(), 0, false);
         }
     }
+    let wash = if scene.dark { 0.30 } else { 0.36 };
     for r in &scene.highlights {
-        window.paint_quad(fill(rect(r), color(highlight, 0.36)));
+        window.paint_quad(fill(rect(r), color(highlight, wash)));
     }
     for (r, a) in &scene.marks {
         window.paint_quad(fill(rect(r), color(mark, 0.26 * a)));
@@ -1275,7 +1653,7 @@ mod check {
         unsafe { std::env::set_var("HOME", &home) };
         let pdf = std::path::PathBuf::from(std::env::var("PDF").unwrap());
         let mut b = super::Reader::open(&pdf).unwrap();
-        let view = super::View { body: crate::ui::Rect::new(800.0, 50.0, 700.0, 900.0), sf: 2.0 };
+        let view = super::View { body: crate::ui::Rect::new(800.0, 50.0, 700.0, 900.0), sf: 2.0, zoom: 1.0 };
         b.goto(29);
         for _ in 0..40 {
             b.tick(Some(view), true);
@@ -1310,5 +1688,35 @@ mod check {
         assert_eq!(b.marks.len(), 2);
         drop(b);
         let _ = std::fs::remove_dir_all(home);
+    }
+}
+
+#[cfg(test)]
+mod look {
+    /// PDF=book.pdf PAGE=36 OUT=dir cargo test book::look -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn trimmed_and_dark() {
+        let pdf = std::path::PathBuf::from(std::env::var("PDF").unwrap());
+        let page: usize = std::env::var("PAGE").unwrap().parse::<usize>().unwrap() - 1;
+        let out = std::path::PathBuf::from(std::env::var("OUT").unwrap());
+        let sizes = super::page_sizes(&pdf).unwrap();
+        let t = std::time::Instant::now();
+        let crops = super::find_crops(&pdf, &sizes);
+        println!("crops {crops:?} in {:?}", t.elapsed());
+        let (w, h) = sizes[page];
+        let c = crops.map(|c| c[page % 2]).unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        let crop = [c[0] * w, c[1] * h, c[2] * w, c[3] * h];
+        let pw = 900u32;
+        let ph = (pw as f32 * (crop[3] - crop[1]) / (crop[2] - crop[0])).round() as u32;
+        for dark in [false, true] {
+            let t = std::time::Instant::now();
+            let (rw, rh, mut rgb) = super::render_rgb(&pdf, page, pw, ph, crop, (w, h)).unwrap();
+            if dark {
+                super::to_dark(&mut rgb, rw, rh);
+            }
+            println!("{rw}x{rh} dark={dark} in {:?}", t.elapsed());
+            image::RgbImage::from_raw(rw, rh, rgb).unwrap().save(out.join(format!("page-{dark}.png"))).unwrap();
+        }
     }
 }

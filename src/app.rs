@@ -296,6 +296,16 @@ const NB_MARGIN: f32 = 96.0;
 const MIN_ZOOM: f32 = 0.45;
 const NOTEBOOK_MIN: f32 = COL_W * MIN_ZOOM + 2.0 * NB_MARGIN;
 
+/// The controls in the book's head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BookButton {
+    Look,
+    Trim,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+}
+
 /// What the side panel can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Face {
@@ -355,6 +365,8 @@ pub struct Pad {
     book: Option<book::Reader>,
     book_front: bool,
     book_touch: Option<BookTouch>,
+    /// How book pages look (light, dark, or as the notebook): one setting for every book.
+    book_look: book::Look,
     /// The panel's width as dragged by its grip, a fraction of the window, for each face (book, code, skill map).
     side_fracs: [Option<f32>; 3],
     /// The grip is being dragged.
@@ -647,6 +659,7 @@ impl Pad {
             book: None,
             book_front: false,
             book_touch: None,
+            book_look: load_settings()["book_look"].as_str().and_then(book::Look::parse).unwrap_or(book::Look::Auto),
             side_fracs: {
                 let saved = load_settings();
                 let f = |k: &str| saved["side_widths"][k].as_f64().map(|v| v as f32);
@@ -968,6 +981,9 @@ impl Pad {
         if let Some((_, _, face)) = self.side_switch().filter(|(r, ..)| r.contains(x, y)) {
             return self.turn_side(face);
         }
+        if let Some((.., what)) = self.book_buttons().into_iter().find(|(r, ..)| r.contains(x, y)) {
+            return self.book_button(what);
+        }
         match self.side_layout() {
             Some((_, close)) if close.contains(x, y) => self.close_side(),
             _ => self.focus_side(true),
@@ -1013,14 +1029,10 @@ impl Pad {
                 "code" => self.open_code(None, true),
                 "progress" => self.show_progress(true),
                 "book" => {
-                    if let Err(e) = self.open_book(None, true) {
-                        self.toast(e);
-                    }
+                    self.book_command("");
                 }
                 c if c.starts_with("book ") => {
-                    if let Err(e) = self.open_book(Some(&c[5..]), true) {
-                        self.toast(e);
-                    }
+                    self.book_command(&c[5..]);
                 }
                 n if self.book_shown() && n.parse::<usize>().is_ok() => {
                     if let Some(b) = self.book.as_mut() {
@@ -1046,14 +1058,10 @@ impl Pad {
             "code" => self.open_code(None, true),
             c if c.starts_with("code ") => self.open_code(Some(c[5..].trim()), true),
             "book" | "read" => {
-                if let Err(e) = self.open_book(None, true) {
-                    self.toast(e);
-                }
+                self.book_command("");
             }
             c if c.starts_with("book ") || c.starts_with("read ") => {
-                if let Err(e) = self.open_book(Some(&c[5..]), true) {
-                    self.toast(e);
-                }
+                self.book_command(&c[5..]);
             }
             _ => return false,
         }
@@ -1069,11 +1077,95 @@ impl Pad {
         }
         let (card, _) = self.side_layout()?;
         let body = Rect::new(card.x, card.y + SIDE_HEAD, card.w, (card.h - SIDE_HEAD - STATUS_H).max(10.0));
-        Some(book::View { body, sf: self.scale.max(1.0) })
+        Some(book::View { body, sf: self.scale.max(1.0), zoom: self.book.as_ref().map_or(1.0, |b| b.zoom()) })
     }
 
     fn in_book(&self, x: f32, y: f32) -> bool {
         self.side_open() && self.book_view().is_some_and(|v| v.body.contains(x, y))
+    }
+
+    /// `:book …`: a PDF to open (or none: the one open, or the last one read), or how the pages look:
+    /// dark | light | auto, trim | notrim, zoom <n> | zoom in | zoom out.
+    fn book_command(&mut self, arg: &str) {
+        let arg = arg.trim();
+        let (word, rest) = arg.split_once(' ').map_or((arg, ""), |(a, b)| (a, b.trim()));
+        if let Some(look) = book::Look::parse(word).filter(|_| rest.is_empty()) {
+            return self.set_book_look(look);
+        }
+        let Some(b) = self.book.as_mut() else {
+            if let Err(e) = self.open_book(Some(arg).filter(|a| !a.is_empty()), true) {
+                self.toast(e);
+            }
+            return;
+        };
+        match (word, rest) {
+            ("trim", "") | ("trim", "on") => b.set_trim(true),
+            ("notrim", "") | ("trim", "off") => b.set_trim(false),
+            ("zoom", "in") | ("+", "") => b.set_zoom(b.zoom() + 0.1),
+            ("zoom", "out") | ("-", "") => b.set_zoom(b.zoom() - 0.1),
+            ("zoom", z) if !z.is_empty() => match z.trim_end_matches('%').parse::<f32>() {
+                Ok(v) => b.set_zoom(if v > 5.0 { v / 100.0 } else { v }),
+                Err(_) => self.toast("zoom 1.3, zoom 130%, zoom in, zoom out"),
+            },
+            ("zoom", "") => b.set_zoom(1.0),
+            _ => {
+                if let Err(e) = self.open_book(Some(arg).filter(|a| !a.is_empty()), true) {
+                    self.toast(e);
+                }
+                return;
+            }
+        }
+        self.book_front = true;
+        self.open_side(true);
+    }
+
+    /// Light, dark or as the notebook is: kept for every book.
+    fn set_book_look(&mut self, look: book::Look) {
+        self.book_look = look;
+        save_setting("book_look", json!(look.as_str()));
+        self.toast(match look {
+            book::Look::Auto => "Book pages follow the notebook's theme",
+            book::Look::Light => "Book pages as printed",
+            book::Look::Dark => "Book pages by lamplight",
+        });
+    }
+
+    /// The controls in the book's head (right to left, before the face switch): zoom out, the zoom,
+    /// zoom in, trim, and the look. Where each is, what it says, what it does.
+    fn book_buttons(&self) -> Vec<(Rect, String, BookButton)> {
+        let (Some(b), Some((_, close))) = (self.book.as_ref().filter(|_| self.book_shown()), self.side_layout()) else { return Vec::new() };
+        let mut right = self.side_switch().map_or(close.x, |(r, ..)| r.x) - 8.0;
+        let items = [
+            (self.book_look.as_str().to_owned(), BookButton::Look),
+            ((if b.trim() { "trimmed" } else { "full page" }).to_owned(), BookButton::Trim),
+            ("+".to_owned(), BookButton::ZoomIn),
+            (format!("{:.0}%", b.zoom() * 100.0), BookButton::ZoomReset),
+            ("−".to_owned(), BookButton::ZoomOut),
+        ];
+        let mut out = Vec::new();
+        for (label, what) in items {
+            let w = label.chars().count() as f32 * 6.4 + 14.0;
+            let w = if label.chars().count() == 1 { 22.0 } else { w };
+            right -= w;
+            out.push((Rect::new(right, close.y + 2.0, w, 22.0), label, what));
+            right -= 2.0;
+        }
+        out
+    }
+
+    fn book_button(&mut self, what: BookButton) {
+        match what {
+            BookButton::Look => self.set_book_look(self.book_look.next()),
+            BookButton::Trim => {
+                if let Some(b) = self.book.as_mut() {
+                    let on = !b.trim();
+                    b.set_trim(on);
+                }
+            }
+            BookButton::ZoomIn => self.book_command("zoom in"),
+            BookButton::ZoomOut => self.book_command("zoom out"),
+            BookButton::ZoomReset => self.book_command("zoom"),
+        }
     }
 
     /// Open a PDF in the side panel (None: the one open now, or the last one read).
@@ -1152,7 +1244,7 @@ impl Pad {
                 self.book_touch = Some(BookTouch { start: c, last: c, at: Instant::now(), moved: 0.0, speed: 0.0 });
             }
             (Some(c), Some(t)) => {
-                let dy = c.1 - t.last.1;
+                let (dx, dy) = (c.0 - t.last.0, c.1 - t.last.1);
                 let dt = t.at.elapsed().as_secs_f32().max(0.001);
                 t.moved = t.moved.max((c.0 - t.start.0).hypot(c.1 - t.start.1));
                 t.speed = t.speed * 0.6 + (-dy / dt) * 0.4;
@@ -1161,6 +1253,7 @@ impl Pad {
                 if t.moved > 8.0 {
                     if let Some(b) = self.book.as_mut() {
                         b.scroll_by(view, -dy);
+                        b.pan_by(view, -dx);
                     }
                 }
             }
@@ -1196,6 +1289,15 @@ impl Pad {
                 let p = b.page(view);
                 b.goto(p.saturating_sub(1));
             }
+            (_, Some("+"), _) | (_, Some("="), _) => {
+                let z = b.zoom();
+                b.set_zoom(z + 0.1);
+            }
+            (_, Some("-"), _) => {
+                let z = b.zoom();
+                b.set_zoom(z - 0.1);
+            }
+            (_, Some("0"), _) => b.set_zoom(1.0),
             ("home", ..) => b.goto(0),
             ("end", ..) | (_, Some("G"), _) => {
                 let n = b.pages();
@@ -1459,9 +1561,7 @@ impl Pad {
             "list" | "notebooks" | "ls" | "nb" | "buffers" => self.toggle_notebooks(),
             "new" | "enew" => self.switch_notebook(None),
             "book" => {
-                if let Err(e) = self.open_book((!arg.is_empty()).then_some(arg), true) {
-                    self.toast(e);
-                }
+                self.book_command(arg);
             }
             other => self.toast(format!("Not a code command: :{other}  (tab completes; try :w :q :e <file> :<line> :book)")),
         }
@@ -4095,14 +4195,10 @@ impl Pad {
             }
             "light" => self.set_dark(false),
             "book" | "read" => {
-                if let Err(e) = self.open_book(None, true) {
-                    self.toast(e);
-                }
+                self.book_command("");
             }
             c if c.starts_with("book ") || c.starts_with("read ") => {
-                if let Err(e) = self.open_book(Some(&c[5..]), true) {
-                    self.toast(e);
-                }
+                self.book_command(&c[5..]);
             }
             other => self.toast(format!("Not a command: :{other}  (tab completes; try :w :q :new :list :book :code :config)")),
         }
@@ -4649,6 +4745,7 @@ impl Pad {
         let reading = self.side_open() && self.window_active;
         let view = self.book_view();
         if let Some(b) = self.book.as_mut() {
+            b.set_dark(self.book_look.dark(theme::dark()));
             dirty |= b.tick(view, reading && view.is_some());
         }
         // The code editor: autosave after a pause, take changes made on disk, fade the agent's edit flashes.
@@ -6025,12 +6122,13 @@ impl Pad {
             _ if book.is_some() => {
                 let (b, view) = book.unwrap();
                 let page = b.page(view);
+                let controls: f32 = self.book_buttons().iter().map(|(r, ..)| r.w + 2.0).sum::<f32>() + 8.0;
                 let head = div()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .min_w_0()
-                    .pr(px(40.0 + switch.as_ref().map_or(0.0, |(r, ..)| r.w + 6.0)))
+                    .pr(px(40.0 + controls + switch.as_ref().map_or(0.0, |(r, ..)| r.w + 6.0)))
                     .child(div().min_w_0().truncate().font_family(serif()).text_size(px(13.5)).text_color(rgb(p().ink)).child(b.title.clone()));
                 let left = match &side.command {
                     Some(cmd) => div()
@@ -6259,6 +6357,30 @@ impl Pad {
                         ),
                 )
             })
+            .children(self.book_buttons().into_iter().enumerate().map(|(i, (rect, label, what))| {
+                abs(rect.relative_to(card))
+                    .id(("book-button", i))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .font_family(mono())
+                    .text_size(px(if label.chars().count() == 1 { 14.0 } else { 10.5 }))
+                    .text_color(rgb(p().muted))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p().sunken)).text_color(rgb(p().ink)))
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if !this.pen_in_range {
+                                this.book_button(what);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+            }))
             .when_some(switch, |el, (rect, label, face)| {
                 el.child(
                     abs(rect.relative_to(card))
@@ -6322,9 +6444,17 @@ impl Pad {
             .child(canvas(|_, _, _| {}, move |_, _, window, _| book::paint(&scene, window, edge, hl, mark)).absolute().size_full())
             .children(notes)
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
-                let d = f32::from(ev.delta.pixel_delta(px(40.0)).y);
+                let d = ev.delta.pixel_delta(px(40.0));
+                let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+                let (dx, dy) = if ev.modifiers.shift { (dy, 0.0) } else { (dx, dy) };
                 if let (Some(view), Some(b)) = (this.book_view(), this.book.as_mut()) {
-                    b.scroll_by(view, -d);
+                    if ev.modifiers.control {
+                        let z = b.zoom();
+                        b.set_zoom(z + dy.signum() * 0.1);
+                    } else {
+                        b.scroll_by(view, -dy);
+                        b.pan_by(view, -dx);
+                    }
                 }
                 cx.stop_propagation();
                 cx.notify();
