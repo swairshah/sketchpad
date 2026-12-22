@@ -359,6 +359,12 @@ impl Side {
         self.from + (to - self.from) * eased
     }
 
+    /// Where the slide ends: the notebook takes this width at once and the panel slides over it,
+    /// so the notebook's text rewraps once instead of on every frame of the slide.
+    fn settled(&self) -> f32 {
+        if self.open { 1.0 } else { 0.0 }
+    }
+
     fn turn(&mut self, open: bool) {
         if self.open != open {
             self.from = self.shown();
@@ -991,12 +997,18 @@ impl Pad {
     }
 
     fn open_side(&mut self, focus: bool) {
+        if !self.side_open() {
+            self.anchor_view();
+        }
         let side = self.side.get_or_insert_with(|| Side { focused: false, command: None, completion: None, from: 0.0, since: Instant::now(), open: true });
         side.turn(true);
         side.focused |= focus;
     }
 
     fn close_side(&mut self) {
+        if self.side_open() {
+            self.anchor_view();
+        }
         if let Some(side) = &mut self.side {
             side.turn(false);
             side.focused = false;
@@ -1123,9 +1135,14 @@ impl Pad {
         }
     }
 
-    /// The window width the panel takes from the notebook right now.
+    /// The window width the panel covers right now, mid-slide included.
     fn side_width(&self) -> f32 {
         self.side.as_ref().map_or(0.0, |s| self.side_full_width() * s.shown())
+    }
+
+    /// The window width the notebook gives the panel: all of it as soon as the panel turns.
+    fn side_room(&self) -> f32 {
+        self.side.as_ref().map_or(0.0, |s| self.side_full_width() * s.settled())
     }
 
     /// Window rects of the panel's card and its close button.
@@ -4832,6 +4849,7 @@ impl Pad {
         *self.measured.borrow_mut() = Measured::default();
         self.reveal_transcript = false;
         self.opening_notebook = true;
+        self.keep_view = None;
         self.momentum = 0.0;
         self.pad_last = None;
         self.scroll_target = None;
@@ -4870,7 +4888,16 @@ impl Pad {
     // ------------------------------------------------------------- config
 
     fn set_text_scale(&mut self, scale: f32) {
-        // What's in the middle of the screen stays there while the text rewraps at the new size.
+        self.anchor_view();
+        self.text_scale = scale.clamp(0.6, 2.0);
+        save_setting("text_scale", json!(self.text_scale));
+    }
+
+    /// What's in the middle of the screen stays there while the text rewraps (a new size, a new width).
+    fn anchor_view(&mut self) {
+        if self.opening_notebook {
+            return;
+        }
         let fy = (self.viewport.1 - STATUS_H) / 2.0;
         let y = self.scroll + fy / self.zoom;
         let blocks = self.measured.borrow().blocks.clone();
@@ -4879,8 +4906,6 @@ impl Pad {
             (i, if y < top + h { (y - top) / h.max(1.0) } else { 1.0 + (y - top - h) * self.zoom })
         });
         self.keep_view = at.map(|(i, frac)| (i, frac, fy, 4));
-        self.text_scale = scale.clamp(0.6, 2.0);
-        save_setting("text_scale", json!(self.text_scale));
     }
 
     fn set_side_scale(&mut self, scale: f32) {
@@ -8189,7 +8214,7 @@ impl Render for Pad {
             }
         }
         self.window_w = f32::from(size.width);
-        self.viewport = ((self.window_w - self.side_width()).max(1.0), f32::from(size.height));
+        self.viewport = ((self.window_w - self.side_room()).max(1.0), f32::from(size.height));
         // A narrow window shows the whole notebook smaller instead of cropping it,
         // so handwriting stays where it was written relative to the text.
         // The column keeps clear margins (the rail, the notebooks button) however narrow the notebook gets: it shrinks first.
