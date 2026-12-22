@@ -8502,6 +8502,8 @@ impl Pad {
             tops.push((top, h));
             top += h + BLOCK_GAP;
         }
+        // Before borrowing: ink_room reads the measurements too.
+        let room = if upto >= n { self.ink_room() } else { 0.0 };
         let mut m = self.measured.borrow_mut();
         m.blocks.resize(n + 1, (0.0, 0.0));
         for (i, t) in tops.into_iter().enumerate() {
@@ -8509,7 +8511,7 @@ impl Pad {
         }
         if upto >= n {
             // The composer: only its top is known without laying it out.
-            m.blocks[n].0 = top + if self.ink_room() > 0.0 { self.ink_room() + BLOCK_GAP } else { 0.0 };
+            m.blocks[n].0 = top + if room > 0.0 { room + BLOCK_GAP } else { 0.0 };
         }
     }
 }
