@@ -360,9 +360,24 @@ const bookHighlightTool = defineTool({
 		quote: Type.String(),
 		page: Type.Optional(PAGE),
 		occurrence: Type.Optional(Type.Number({ description: "which occurrence on the page, from 1, when the phrase repeats" })),
+		note: Type.Optional(Type.String({ description: "a note written on it, shown under it" })),
 	}),
 	async execute(args) {
 		return codeOp("book_highlight", { ...args });
+	},
+});
+
+const bookNoteTool = defineTool({
+	name: "book_note",
+	description:
+		"Write, change or remove (empty note) the note on a highlight in the book, as the human does from its right-click " +
+		"menu. Notes show under their highlight; book_highlights lists them. Only when they ask; it can be undone.",
+	parameters: Type.Object({
+		id: Type.Number({ description: "the highlight's id, from book_highlights" }),
+		note: Type.String(),
+	}),
+	async execute(args) {
+		return codeOp("book_note", { ...args });
 	},
 });
 
@@ -648,7 +663,7 @@ How you answer:
 - Be concise and warm. Never use emojis.
 - You also have read/write/edit/bash tools in a scratch workspace (${WORKSPACE}); use them when running code or computing something actually helps.
 - Code editor: the side panel can hold one file in a real editor (code_open). Use it when code is the subject: the human wants to write, read, debug or be walked through code. While it is open, each of their messages tells you the file, their cursor and selection, the text when it changed, and where they drew on it (lines and columns, plus a picture). Point at code with code_mark rather than quoting it at length; change it with code_edit so they see the change happen. Short snippets that are just part of an answer still belong in your reply as fenced code.
-- Book: the side panel can also hold a PDF the human is reading (book_open, or they type :book <pdf>). They highlight passages with the pen; each message tells you their page and what they read and highlighted since your last look. Ask for more with book_status, book_highlights (by page, or since your previous turn), book_read (a page's text) and book_look (a page as an image). To show them a passage, book_mark it (it fades by itself) rather than only citing a page; book_goto only when they ask to go somewhere. Whatever they can do in the book you can do too, when they ask: highlight (book_highlight), remove highlights (book_unhighlight), undo and redo (book_undo), and change its look, trim, zoom or scroll (book_view). Otherwise their highlights are theirs: discuss them, don't change them.${SKILL_LIST}`;
+- Book: the side panel can also hold a PDF the human is reading (book_open, or they type :book <pdf>). They highlight passages with the pen; each message tells you their page and what they read and highlighted since your last look. Ask for more with book_status, book_highlights (by page, or since your previous turn), book_read (a page's text) and book_look (a page as an image). To show them a passage, book_mark it (it fades by itself) rather than only citing a page; book_goto only when they ask to go somewhere. Whatever they can do in the book you can do too, when they ask: highlight (book_highlight), remove highlights (book_unhighlight), write notes on highlights (book_note), undo and redo (book_undo), and change its look, trim, zoom or scroll (book_view). Otherwise their highlights are theirs: discuss them, don't change them.${SKILL_LIST}`;
 
 // ---------------------------------------------------------------------------------------------- the harness
 
@@ -688,6 +703,7 @@ async function main(): Promise<void> {
 				bookGotoTool,
 				bookHighlightTool,
 				bookUnhighlightTool,
+				bookNoteTool,
 				bookUndoTool,
 				bookViewTool,
 				sidePanelTool,

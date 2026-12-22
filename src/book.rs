@@ -536,12 +536,16 @@ pub struct Highlight {
     /// Made by the agent (book_highlight), not the pen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_agent: bool,
+    /// A note written on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// A change to the highlights, for undo and redo.
 enum Change {
     Added(Vec<Highlight>),
     Removed(Vec<Highlight>),
+    Noted { id: u64, before: Option<String>, after: Option<String> },
 }
 
 impl Change {
@@ -549,6 +553,9 @@ impl Change {
         let (verb, hs) = match self {
             Change::Added(hs) => ("highlighting", hs),
             Change::Removed(hs) => ("removing", hs),
+            Change::Noted { after: None, .. } => return "removing a note".to_owned(),
+            Change::Noted { before: None, .. } => return "adding a note".to_owned(),
+            Change::Noted { .. } => return "editing a note".to_owned(),
         };
         match hs.as_slice() {
             [h] if !h.text.is_empty() => format!("{verb} \"{}\"", clip(&h.text, 40)),
@@ -1279,7 +1286,7 @@ impl Reader {
 
     fn add_highlight(&mut self, page: usize, text: String, rects: Vec<[f32; 4]>, by_agent: bool) -> u64 {
         self.state.next_id += 1;
-        let h = Highlight { id: self.state.next_id, page, text, rects, at: now(), by_agent };
+        let h = Highlight { id: self.state.next_id, page, text, rects, at: now(), by_agent, note: None };
         self.state.highlights.push(h.clone());
         self.record(Change::Added(vec![h]));
         self.state.next_id
@@ -1293,6 +1300,49 @@ impl Reader {
             self.record(Change::Removed(gone.clone()));
         }
         gone
+    }
+
+    pub fn highlight(&self, id: u64) -> Option<&Highlight> {
+        self.state.highlights.iter().find(|h| h.id == id)
+    }
+
+    /// Write a highlight's note (None or blank: no note). False: no such highlight, or no change.
+    pub fn set_note(&mut self, id: u64, note: Option<String>) -> bool {
+        let after = note.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+        let Some(h) = self.state.highlights.iter_mut().find(|h| h.id == id) else { return false };
+        if h.note == after {
+            return false;
+        }
+        let before = std::mem::replace(&mut h.note, after.clone());
+        self.record(Change::Noted { id, before, after });
+        true
+    }
+
+    /// Where a highlight is in the window: the box around its bands.
+    pub fn highlight_rect(&self, view: View, id: u64) -> Option<Rect> {
+        let h = self.highlight(id)?;
+        let rs: Vec<Rect> = h.rects.iter().map(|&r| self.to_window(view, h.page, r)).collect();
+        let x0 = rs.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+        let y0 = rs.iter().map(|r| r.y).fold(f32::MAX, f32::min);
+        let x1 = rs.iter().map(|r| r.x + r.w).fold(f32::MIN, f32::max);
+        let y1 = rs.iter().map(|r| r.y + r.h).fold(f32::MIN, f32::max);
+        (x1 > x0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
+    }
+
+    /// The notes on highlights on screen, under each (`skip`: the one being edited).
+    pub fn highlight_notes(&self, view: View, skip: Option<u64>) -> Vec<NoteAt> {
+        let (a, b) = self.visible(view);
+        self.state
+            .highlights
+            .iter()
+            .filter(|h| h.page >= a && h.page <= b && Some(h.id) != skip)
+            .filter_map(|h| {
+                let text = h.note.clone()?;
+                let last = self.to_window(view, h.page, *h.rects.last()?);
+                let page = self.page_rect(view, h.page);
+                Some(NoteAt { x: page.x + 12.0, y: last.y + last.h + 4.0, w: page.w - 24.0, text, alpha: 1.0 })
+            })
+            .collect()
     }
 
     /// The highlight under a point in the window, topmost (latest) first.
@@ -1315,6 +1365,13 @@ impl Reader {
         let (hs, add) = match change {
             Change::Added(hs) => (hs, forward),
             Change::Removed(hs) => (hs, !forward),
+            Change::Noted { id, before, after } => {
+                if let Some(h) = self.state.highlights.iter_mut().find(|h| h.id == *id) {
+                    h.note = if forward { after.clone() } else { before.clone() };
+                }
+                self.changed.get_or_insert_with(Instant::now);
+                return;
+            }
         };
         let ids: Vec<u64> = hs.iter().map(|h| h.id).collect();
         self.state.highlights.retain(|h| !ids.contains(&h.id));
@@ -1430,7 +1487,8 @@ impl Reader {
             let ago = if ago < 90.0 { format!("{ago:.0}s ago") } else if ago < 5400.0 { format!("{:.0} min ago", ago / 60.0) } else { format!("{:.0} h ago", ago / 3600.0) };
             let text = if h.text.is_empty() { "(a figure or area with no text layer: book_look shows it)".to_owned() } else { format!("\"{}\"", h.text) };
             let by = if h.by_agent { ", yours" } else { "" };
-            format!("- p.{} [{ago}, id {}{by}]: {text}", h.page + 1, h.id)
+            let note = h.note.as_ref().map_or(String::new(), |n| format!("\n  note: {n}"));
+            format!("- p.{} [{ago}, id {}{by}]: {text}{note}", h.page + 1, h.id)
         })
         .collect()
     }
@@ -1607,6 +1665,14 @@ impl Reader {
                     self.reveal(v, page, rects[0]);
                 }
                 let id = self.add_highlight(page, text.clone(), rects, true);
+                if let Some(n) = payload.get("note").and_then(Value::as_str) {
+                    if let Some(h) = self.state.highlights.iter_mut().find(|h| h.id == id) {
+                        h.note = Some(n.trim().to_owned()).filter(|n| !n.is_empty());
+                    }
+                    if let Some(Change::Added(hs)) = self.undo.last_mut() {
+                        hs[0].note = Some(n.trim().to_owned()).filter(|n| !n.is_empty());
+                    }
+                }
                 let moved = if page != near { format!(" (found on page {}, not {})", page + 1, near + 1) } else { String::new() };
                 summary(format!("Highlighted \"{text}\" on {}{moved} (id {id}). It stays, like the human's own; they can undo it.", self.page_name(page)))
             }
@@ -1624,6 +1690,20 @@ impl Reader {
                     return Err(format!("no highlight has id {ids:?}"));
                 }
                 summary(format!("Removed {} highlight(s):\n{}", gone.len(), self.highlight_lines(gone.iter()).join("\n")))
+            }
+            "book_note" => {
+                let id = payload.get("id").and_then(Value::as_u64).ok_or("which highlight? its id (book_highlights lists them)")?;
+                let note = payload.get("note").and_then(Value::as_str).map(str::to_owned);
+                if self.highlight(id).is_none() {
+                    return Err(format!("no highlight has id {id}"));
+                }
+                if !self.set_note(id, note.clone()) {
+                    return summary("The note is already that.".to_owned());
+                }
+                summary(match note.filter(|n| !n.trim().is_empty()) {
+                    Some(n) => format!("Wrote the note on highlight {id}: {n}"),
+                    None => format!("Removed the note on highlight {id}."),
+                })
             }
             "book_undo" | "book_redo" => {
                 let n = payload.get("times").and_then(Value::as_u64).unwrap_or(1).clamp(1, 50);
@@ -1894,6 +1974,9 @@ mod check {
             ("book_highlight", json!({"page": 30, "quote": quote})),
             ("book_undo", json!({"times": 2})),
             ("book_redo", json!({})),
+            ("book_note", json!({"id": id, "note": "the key idea"})),
+            ("book_highlights", json!({})),
+            ("book_undo", json!({})),
             ("book_unhighlight", json!({"ids": [id]})),
             ("book_view", json!({"zoom": 1.5, "trim": false})),
             ("book_highlights", json!({})),

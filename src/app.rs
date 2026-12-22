@@ -538,6 +538,12 @@ pub struct Pad {
     last_ink_code: bool,
     /// The last highlight made or rubbed out was on the book: undo goes there.
     last_ink_book: bool,
+    /// The menu a right click opened on a highlight: its id, and where (window px).
+    book_menu: Option<(u64, f32, f32)>,
+    /// The note being written on a highlight: its id and the text so far.
+    book_note: Option<(u64, String)>,
+    /// A press that closed the menu or the note: the rest of it draws nothing.
+    book_swallow: bool,
     code_touch: Option<CodeTouch>,
     code_hover: Option<(f32, f32)>,
     /// A mouse drag is selecting code.
@@ -829,6 +835,9 @@ impl Pad {
             code_pen: false,
             last_ink_code: false,
             last_ink_book: false,
+            book_menu: None,
+            book_note: None,
+            book_swallow: false,
             code_touch: None,
             code_hover: None,
             code_drag: None,
@@ -1417,6 +1426,23 @@ impl Pad {
             return;
         };
         let erase = rubber || self.tool == Tool::Eraser;
+        if self.book_swallow {
+            self.book_swallow = touching;
+            return;
+        }
+        if touching && self.book.as_ref().is_some_and(|b| !b.inking()) && (self.book_menu.is_some() || self.book_note.is_some()) {
+            // A press with the menu or a note open answers that, and draws nothing.
+            self.book_swallow = true;
+            if let Some((_, _, what)) = self.book_menu_items().into_iter().find(|(r, ..)| r.contains(x, y)) {
+                return self.book_menu_pick(what);
+            }
+            if self.book_note_rect().is_some_and(|r| r.contains(x, y)) {
+                return;
+            }
+            self.book_menu = None;
+            self.save_book_note();
+            return;
+        }
         let Some(b) = self.book.as_mut() else { return };
         if touching && !b.inking() {
             b.stop();
@@ -1440,19 +1466,111 @@ impl Pad {
         }
     }
 
-    /// A right click on the book: the highlight under it goes (ctrl+z brings it back).
+    /// A right click on the book: a menu for the highlight under it (edit its note, delete it).
     fn book_right_click(&mut self, x: f32, y: f32) {
-        let (Some(view), Some(b)) = (self.book_view(), self.book.as_mut()) else { return };
-        let Some(id) = b.highlight_at(view, x, y) else { return };
-        let gone = b.remove_highlights(&[id]);
-        self.last_ink_book = true;
-        self.last_ink_code = false;
-        self.focus_side(true);
-        let what = gone.first().filter(|h| !h.text.is_empty()).map_or("the highlight".to_owned(), |h| {
-            let t: String = h.text.chars().take(40).collect();
-            format!("\"{t}{}\"", if h.text.chars().count() > 40 { "…" } else { "" })
-        });
-        self.toast(format!("Removed {what} (ctrl+z brings it back)"));
+        self.save_book_note();
+        let (Some(view), Some(b)) = (self.book_view(), self.book.as_ref()) else { return };
+        self.book_menu = b.highlight_at(view, x, y).map(|id| (id, x, y));
+        if self.book_menu.is_some() {
+            self.focus_side(true);
+        }
+    }
+
+    /// The menu's rows (window px): Edit note, Delete.
+    fn book_menu_items(&self) -> Vec<(Rect, &'static str, char)> {
+        let (Some((id, x, y)), Some(view)) = (self.book_menu, self.book_view()) else { return Vec::new() };
+        let has_note = self.book.as_ref().and_then(|b| b.highlight(id)).is_some_and(|h| h.note.is_some());
+        let (w, h) = (148.0, 30.0);
+        let body = view.body;
+        let x = x.min(body.x + body.w - w - 6.0).max(body.x + 6.0);
+        let y = y.min(body.y + body.h - 2.0 * h - 14.0).max(body.y + 6.0);
+        vec![
+            (Rect::new(x + 4.0, y + 4.0, w - 8.0, h), if has_note { "Edit note" } else { "Add note" }, 'e'),
+            (Rect::new(x + 4.0, y + 4.0 + h, w - 8.0, h), "Delete", 'd'),
+        ]
+    }
+
+    fn book_menu_pick(&mut self, what: char) {
+        let Some((id, ..)) = self.book_menu.take() else { return };
+        let Some(b) = self.book.as_mut() else { return };
+        match what {
+            'e' => {
+                let text = b.highlight(id).and_then(|h| h.note.clone()).unwrap_or_default();
+                self.book_note = Some((id, text));
+            }
+            'd' => {
+                let gone = b.remove_highlights(&[id]);
+                self.last_ink_book = true;
+                self.last_ink_code = false;
+                let what = gone.first().filter(|h| !h.text.is_empty()).map_or("the highlight".to_owned(), |h| {
+                    let t: String = h.text.chars().take(40).collect();
+                    format!("\"{t}{}\"", if h.text.chars().count() > 40 { "…" } else { "" })
+                });
+                self.toast(format!("Removed {what} (ctrl+z brings it back)"));
+            }
+            _ => {}
+        }
+    }
+
+    /// Where the note being written goes (window px): under its highlight.
+    fn book_note_rect(&self) -> Option<Rect> {
+        let (id, text) = self.book_note.as_ref()?;
+        let view = self.book_view()?;
+        let r = self.book.as_ref()?.highlight_rect(view, *id)?;
+        let body = view.body;
+        let w = (body.w - 24.0).min(440.0);
+        let x = r.x.min(body.x + body.w - w - 12.0).max(body.x + 12.0);
+        let lines = text.split('\n').map(|l| 1 + l.chars().count() * 8 / w.max(80.0) as usize).sum::<usize>().max(1);
+        Some(Rect::new(x, r.y + r.h + 6.0, w, 18.0 * lines as f32 + 40.0))
+    }
+
+    /// Keep the note being written (blank: no note).
+    fn save_book_note(&mut self) {
+        let Some((id, text)) = self.book_note.take() else { return };
+        if let Some(b) = self.book.as_mut() {
+            if b.set_note(id, Some(text.clone())) {
+                self.last_ink_book = true;
+                self.last_ink_code = false;
+                self.toast(if text.trim().is_empty() { "Note removed" } else { "Note kept" });
+            }
+        }
+    }
+
+    /// Keys while the highlight menu or a note is open. False: not for them.
+    fn book_overlay_key(&mut self, key: &vim::Key) -> bool {
+        if self.book_menu.is_some() {
+            match (key.key.as_str(), key.ch.as_deref()) {
+                ("escape", _) => self.book_menu = None,
+                (_, Some("e")) | ("enter", _) => self.book_menu_pick('e'),
+                (_, Some("d")) | ("delete", _) | ("backspace", _) => self.book_menu_pick('d'),
+                _ => {}
+            }
+            return true;
+        }
+        let Some((_, text)) = self.book_note.as_mut() else { return false };
+        match key.key.as_str() {
+            "escape" => self.book_note = None,
+            "enter" if key.shift => text.push('\n'),
+            "enter" => self.save_book_note(),
+            "backspace" if key.ctrl => {
+                let cut = text.trim_end().len();
+                let start = text[..cut].rfind(char::is_whitespace).map_or(0, |i| i + 1);
+                text.truncate(start);
+            }
+            "backspace" => {
+                text.pop();
+            }
+            "u" if key.ctrl => text.clear(),
+            _ if key.ctrl || key.alt => {}
+            _ => {
+                if let Some(c) = key.ch.as_deref().filter(|c| !c.is_empty() && !c.chars().any(char::is_control)) {
+                    text.push_str(c);
+                } else if key.key == "space" {
+                    text.push(' ');
+                }
+            }
+        }
+        true
     }
 
     /// A finger on the book: drags scroll it (and fling it on); a tap gives the panel the keyboard.
@@ -3196,7 +3314,7 @@ impl Pad {
                         }
                     }
                 }
-                if op == "book_undo" || op == "book_redo" || op == "book_highlight" || op == "book_unhighlight" {
+                if matches!(op, "book_undo" | "book_redo" | "book_highlight" | "book_unhighlight" | "book_note") {
                     self.last_ink_book = true;
                     self.last_ink_code = false;
                 }
@@ -3815,6 +3933,15 @@ impl Pad {
         let ch = ks.key_char.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| ks.key.clone());
         if self.config.is_some() {
             self.config_key(&key, window);
+            cx.notify();
+            return;
+        }
+        if (self.book_menu.is_some() || self.book_note.is_some()) && !(self.side_open() && self.book_view().is_some()) {
+            // The book went away under them.
+            self.book_menu = None;
+            self.save_book_note();
+        }
+        if (self.book_menu.is_some() || self.book_note.is_some()) && !(m.platform && !m.control) && self.book_overlay_key(&key) {
             cx.notify();
             return;
         }
@@ -7040,6 +7167,94 @@ impl Pad {
                 .text_color(rgb(p().terra))
                 .child(n.text)
         });
+        let editing = self.book_note.as_ref().map(|(id, _)| *id);
+        let hl_notes = b.highlight_notes(view, editing).into_iter().map(|n| {
+            div()
+                .absolute()
+                .left(px(n.x - origin.0))
+                .top(px(n.y - origin.1))
+                .max_w(px(n.w))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .bg(tint(p().tray, 0xee))
+                .border_1()
+                .border_color(tint(hl, 0x99))
+                .text_size(px(13.0))
+                .line_height(px(18.0))
+                .text_color(rgb(p().ink_dark))
+                .child(n.text)
+        });
+        let menu = (!self.book_menu_items().is_empty()).then(|| {
+            let items = self.book_menu_items();
+            let top = items[0].0;
+            div()
+                .absolute()
+                .left(px(top.x - 4.0 - origin.0))
+                .top(px(top.y - 4.0 - origin.1))
+                .w(px(top.w + 8.0))
+                .p(px(4.0))
+                .rounded(px(8.0))
+                .bg(rgb(p().tray))
+                .border_1()
+                .border_color(rgb(p().card_border))
+                .shadow_lg()
+                .occlude()
+                .children(items.into_iter().map(|(r, label, what)| {
+                    let danger = what == 'd';
+                    div()
+                        .id(SharedString::from(format!("book-menu-{what}")))
+                        .h(px(r.h))
+                        .px(px(10.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .text_size(px(13.0))
+                        .text_color(rgb(if danger { p().error } else { p().ink_dark }))
+                        .hover(|s| s.bg(rgb(p().sunken)))
+                        .child(label)
+                        .child(div().text_size(px(11.0)).text_color(rgb(p().faint)).child(what.to_string()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if !this.pen_in_range {
+                                    this.book_menu_pick(what);
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                }))
+        });
+        let note_box = self.book_note_rect().zip(self.book_note.as_ref()).map(|(r, (_, text))| {
+            div()
+                .absolute()
+                .left(px(r.x - origin.0))
+                .top(px(r.y - origin.1))
+                .w(px(r.w))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(rgb(p().tray))
+                .border_1()
+                .border_color(tint(hl, 0xcc))
+                .shadow_lg()
+                .occlude()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .line_height(px(18.0))
+                        .text_color(rgb(if text.is_empty() { p().faint } else { p().ink_dark }))
+                        .child(if text.is_empty() { "Write a note…".to_owned() } else { format!("{text}▏") }),
+                )
+                .child(div().text_size(px(11.0)).text_color(rgb(p().faint)).child("enter keeps · shift+enter new line · esc cancels"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        });
         div()
             .id("book")
             .relative()
@@ -7049,6 +7264,9 @@ impl Pad {
             .cursor(CursorStyle::IBeam)
             .child(canvas(|_, _, _| {}, move |_, _, window, _| book::paint(&scene, window, edge, hl, mark)).absolute().size_full())
             .children(notes)
+            .children(hl_notes)
+            .children(note_box)
+            .children(menu)
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
                 let d = ev.delta.pixel_delta(px(40.0));
                 let (dx, dy) = (f32::from(d.x), f32::from(d.y));
@@ -7089,7 +7307,7 @@ impl Pad {
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if !this.pen_in_range && ev.pressed_button == Some(MouseButton::Left) && this.book.as_ref().is_some_and(|b| b.inking()) {
+                if !this.pen_in_range && ev.pressed_button == Some(MouseButton::Left) && this.book.as_ref().is_some_and(|b| b.inking()) && !this.book_swallow {
                     let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
                     this.book_pen_event(x, y, true, false);
                     cx.notify();
@@ -7504,6 +7722,7 @@ fn tool_verb(name: &str) -> &str {
             "book_goto" => "Turned to",
             "book_highlight" => "Highlighted",
             "book_unhighlight" => "Removed highlight",
+            "book_note" => "Wrote a note",
             "book_undo" => "Undid in the book",
             "book_redo" => "Redid in the book",
             "book_view" => "Changed the book's view",
