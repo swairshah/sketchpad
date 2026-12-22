@@ -533,6 +533,33 @@ pub struct Highlight {
     pub rects: Vec<[f32; 4]>,
     /// When (unix seconds).
     pub at: f64,
+    /// Made by the agent (book_highlight), not the pen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_agent: bool,
+}
+
+/// A change to the highlights, for undo and redo.
+enum Change {
+    Added(Vec<Highlight>),
+    Removed(Vec<Highlight>),
+}
+
+impl Change {
+    fn what(&self) -> String {
+        let (verb, hs) = match self {
+            Change::Added(hs) => ("highlighting", hs),
+            Change::Removed(hs) => ("removing", hs),
+        };
+        match hs.as_slice() {
+            [h] if !h.text.is_empty() => format!("{verb} \"{}\"", clip(&h.text, 40)),
+            [_] => format!("{verb} a highlight"),
+            hs => format!("{verb} {} highlights", hs.len()),
+        }
+    }
+}
+
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_owned() } else { format!("{}…", s.chars().take(n).collect::<String>()) }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -728,7 +755,7 @@ struct Live {
     page: usize,
     pts: Vec<(f32, f32)>,
     erase: bool,
-    erased: usize,
+    erased: Vec<Highlight>,
 }
 
 /// What the pen did on the book.
@@ -737,6 +764,12 @@ pub enum PenUp {
     Tap,
     Highlighted(String),
     Erased(usize),
+}
+
+/// Undo or redo on the book's highlights: what it did, or None when there is nothing to do.
+pub enum Step {
+    Undid(String),
+    Redid(String),
 }
 
 /// What to paint for the book, owned (it goes into a canvas).
@@ -786,6 +819,9 @@ pub struct Reader {
     done: Receiver<Done>,
     live: Option<Live>,
     pub marks: Vec<Mark>,
+    /// Changes to the highlights this session, to undo and to redo.
+    undo: Vec<Change>,
+    redo: Vec<Change>,
     /// The page being read, and since when (it becomes a visit after DWELL).
     current: usize,
     current_since: f64,
@@ -850,6 +886,8 @@ impl Reader {
             done,
             live: None,
             marks: Vec::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
             current: usize::MAX,
             current_since: now(),
             changed: None,
@@ -1198,26 +1236,29 @@ impl Reader {
         if touching {
             let page = self.live.as_ref().map(|l| l.page);
             let Some((page, px_, py)) = self.to_page(view, x, y, page) else { return None };
-            let live = self.live.get_or_insert(Live { page, pts: Vec::new(), erase, erased: 0 });
+            let live = self.live.get_or_insert(Live { page, pts: Vec::new(), erase, erased: Vec::new() });
             live.pts.push((px_, py));
             if live.erase {
-                let n = self.state.highlights.len();
-                self.state.highlights.retain(|h| {
-                    h.page != page || !h.rects.iter().any(|r| px_ >= r[0] - 3.0 && px_ <= r[2] + 3.0 && py >= r[1] - 3.0 && py <= r[3] + 3.0)
-                });
-                let gone = n - self.state.highlights.len();
-                if let Some(l) = self.live.as_mut() {
-                    l.erased += gone;
-                }
-                if gone > 0 {
+                let (gone, kept): (Vec<Highlight>, Vec<Highlight>) =
+                    std::mem::take(&mut self.state.highlights).into_iter().partition(|h| h.page == page && hit(h, px_, py, 3.0));
+                self.state.highlights = kept;
+                if !gone.is_empty() {
                     self.changed.get_or_insert_with(Instant::now);
+                    if let Some(l) = self.live.as_mut() {
+                        l.erased.extend(gone);
+                    }
                 }
             }
             return None;
         }
         let live = self.live.take()?;
         if live.erase {
-            return Some(if live.erased > 0 { PenUp::Erased(live.erased) } else { PenUp::Nothing });
+            let n = live.erased.len();
+            if n == 0 {
+                return Some(PenUp::Nothing);
+            }
+            self.record(Change::Removed(live.erased));
+            return Some(PenUp::Erased(n));
         }
         let (x0, x1) = live.pts.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
         let (y0, y1) = live.pts.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
@@ -1230,10 +1271,74 @@ impl Reader {
             // Nothing printed under it (a figure, a scanned page): keep the area it covered.
             None => (String::new(), vec![[x0 - 2.0, y0 - 5.0, x1 + 2.0, y1 + 5.0]]),
         };
-        self.state.next_id += 1;
-        self.state.highlights.push(Highlight { id: self.state.next_id, page: live.page, text: text.clone(), rects, at: now() });
-        self.changed.get_or_insert_with(Instant::now);
+        self.add_highlight(live.page, text.clone(), rects, false);
         Some(PenUp::Highlighted(text))
+    }
+
+    // ------------------------------------------------------------------------------- highlights
+
+    fn add_highlight(&mut self, page: usize, text: String, rects: Vec<[f32; 4]>, by_agent: bool) -> u64 {
+        self.state.next_id += 1;
+        let h = Highlight { id: self.state.next_id, page, text, rects, at: now(), by_agent };
+        self.state.highlights.push(h.clone());
+        self.record(Change::Added(vec![h]));
+        self.state.next_id
+    }
+
+    /// Take highlights away by id; what was taken (and can be undone).
+    pub fn remove_highlights(&mut self, ids: &[u64]) -> Vec<Highlight> {
+        let (gone, kept): (Vec<Highlight>, Vec<Highlight>) = std::mem::take(&mut self.state.highlights).into_iter().partition(|h| ids.contains(&h.id));
+        self.state.highlights = kept;
+        if !gone.is_empty() {
+            self.record(Change::Removed(gone.clone()));
+        }
+        gone
+    }
+
+    /// The highlight under a point in the window, topmost (latest) first.
+    pub fn highlight_at(&self, view: View, x: f32, y: f32) -> Option<u64> {
+        let (page, px_, py) = self.to_page(view, x, y, None)?;
+        self.state.highlights.iter().rev().find(|h| h.page == page && hit(h, px_, py, 1.0)).map(|h| h.id)
+    }
+
+    fn record(&mut self, change: Change) {
+        self.undo.push(change);
+        if self.undo.len() > 200 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.changed.get_or_insert_with(Instant::now);
+    }
+
+    /// Put a change in or take it out again (`forward`: as it was made).
+    fn apply(&mut self, change: &Change, forward: bool) {
+        let (hs, add) = match change {
+            Change::Added(hs) => (hs, forward),
+            Change::Removed(hs) => (hs, !forward),
+        };
+        let ids: Vec<u64> = hs.iter().map(|h| h.id).collect();
+        self.state.highlights.retain(|h| !ids.contains(&h.id));
+        if add {
+            self.state.highlights.extend(hs.iter().cloned());
+            self.state.highlights.sort_by(|a, b| a.at.total_cmp(&b.at));
+        }
+        self.changed.get_or_insert_with(Instant::now);
+    }
+
+    pub fn undo(&mut self) -> Option<Step> {
+        let c = self.undo.pop()?;
+        self.apply(&c, false);
+        let what = c.what();
+        self.redo.push(c);
+        Some(Step::Undid(what))
+    }
+
+    pub fn redo(&mut self) -> Option<Step> {
+        let c = self.redo.pop()?;
+        self.apply(&c, true);
+        let what = c.what();
+        self.undo.push(c);
+        Some(Step::Redid(what))
     }
 
     // ------------------------------------------------------------------------------- painting
@@ -1324,7 +1429,8 @@ impl Reader {
             let ago = t - h.at;
             let ago = if ago < 90.0 { format!("{ago:.0}s ago") } else if ago < 5400.0 { format!("{:.0} min ago", ago / 60.0) } else { format!("{:.0} h ago", ago / 3600.0) };
             let text = if h.text.is_empty() { "(a figure or area with no text layer: book_look shows it)".to_owned() } else { format!("\"{}\"", h.text) };
-            format!("- p.{} [{ago}, id {}]: {text}", h.page + 1, h.id)
+            let by = if h.by_agent { ", yours" } else { "" };
+            format!("- p.{} [{ago}, id {}{by}]: {text}", h.page + 1, h.id)
         })
         .collect()
     }
@@ -1475,24 +1581,7 @@ impl Reader {
                 if quote.is_empty() {
                     return summary("Cleared your marks.".to_owned());
                 }
-                let near = self.page_arg(payload, "page")?.or_else(|| view.map(|v| self.page(v))).unwrap_or(0);
-                let nth = payload.get("occurrence").and_then(Value::as_u64).map_or(0, |n| n.saturating_sub(1) as usize);
-                // The page named first, then its neighbours (page numbers are easy to get off by one).
-                let order = [0i64, 1, -1, 2, -2];
-                let found = order.iter().find_map(|d| {
-                    let p = near as i64 + d;
-                    if p < 0 || p as usize >= self.pages() {
-                        return None;
-                    }
-                    let words = self.words(p as usize);
-                    find_quote(&words, &quote, nth).map(|(a, b)| (p as usize, words[a..=b].to_vec()))
-                });
-                let Some((page, words)) = found else {
-                    return Err(format!(
-                        "\"{quote}\" is not on page {} or the pages around it (quote the page's words exactly, a short phrase is enough; book_read shows the text)",
-                        near + 1
-                    ));
-                };
+                let (page, words, near) = self.find_passage(payload, &quote, view)?;
                 let secs = payload.get("seconds").and_then(Value::as_f64).map_or(MARK_SECS, |s| s as f32).clamp(2.0, MARK_MAX);
                 let rects = line_rects(&words);
                 if let Some(v) = view {
@@ -1506,8 +1595,99 @@ impl Reader {
                 let shown = if view.is_some() { "" } else { " The book is not on screen right now, so they will see it when they open it." };
                 summary(format!("Marked \"{}\" on {}{moved} for {secs:.0}s.{shown}", words_text(&words), self.page_name(page)))
             }
+            "book_highlight" => {
+                let quote = payload.get("quote").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+                if quote.is_empty() {
+                    return Err("which words? quote them as printed".to_owned());
+                }
+                let (page, words, near) = self.find_passage(payload, &quote, view)?;
+                let rects = line_rects(&words);
+                let text = words_text(&words);
+                if let Some(v) = view {
+                    self.reveal(v, page, rects[0]);
+                }
+                let id = self.add_highlight(page, text.clone(), rects, true);
+                let moved = if page != near { format!(" (found on page {}, not {})", page + 1, near + 1) } else { String::new() };
+                summary(format!("Highlighted \"{text}\" on {}{moved} (id {id}). It stays, like the human's own; they can undo it.", self.page_name(page)))
+            }
+            "book_unhighlight" => {
+                let mut ids: Vec<u64> = payload.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+                ids.extend(payload.get("id").and_then(Value::as_u64));
+                if let Some(p) = self.page_arg(payload, "page")?.filter(|_| ids.is_empty() && payload.get("all_on_page").and_then(Value::as_bool) == Some(true)) {
+                    ids = self.state.highlights.iter().filter(|h| h.page == p).map(|h| h.id).collect();
+                }
+                if ids.is_empty() {
+                    return Err("which highlights? give their ids (book_highlights lists them), or a page with all_on_page".to_owned());
+                }
+                let gone = self.remove_highlights(&ids);
+                if gone.is_empty() {
+                    return Err(format!("no highlight has id {ids:?}"));
+                }
+                summary(format!("Removed {} highlight(s):\n{}", gone.len(), self.highlight_lines(gone.iter()).join("\n")))
+            }
+            "book_undo" | "book_redo" => {
+                let n = payload.get("times").and_then(Value::as_u64).unwrap_or(1).clamp(1, 50);
+                let mut done = Vec::new();
+                for _ in 0..n {
+                    match if op == "book_undo" { self.undo() } else { self.redo() } {
+                        Some(Step::Undid(w)) => done.push(format!("undid {w}")),
+                        Some(Step::Redid(w)) => done.push(format!("redid {w}")),
+                        None => break,
+                    }
+                }
+                if done.is_empty() {
+                    return summary(format!("Nothing to {}.", if op == "book_undo" { "undo" } else { "redo" }));
+                }
+                summary(format!("{}.", done.join("; ")))
+            }
+            "book_view" => {
+                let mut said = Vec::new();
+                if let Some(t) = payload.get("trim").and_then(Value::as_bool) {
+                    self.set_trim(t);
+                    said.push(if t { "margins trimmed".to_owned() } else { "full pages".to_owned() });
+                }
+                if let Some(z) = payload.get("zoom").and_then(Value::as_f64) {
+                    self.set_zoom(z as f32);
+                    said.push(format!("zoom {:.0}%", self.zoom() * 100.0));
+                }
+                if let Some(d) = payload.get("scroll").and_then(Value::as_f64) {
+                    match view {
+                        Some(v) => {
+                            let page = v.body.h - 2.0 * MARGIN;
+                            self.scroll_by(v, d as f32 * page);
+                            said.push(format!("scrolled to {}", self.page_name(self.page(v))));
+                        }
+                        None => said.push("not scrolled: the book is not on screen".to_owned()),
+                    }
+                }
+                summary(if said.is_empty() { "Nothing changed (give trim, zoom or scroll).".to_owned() } else { format!("Book: {}.", said.join(", ")) })
+            }
             other => Err(format!("unknown op {other}")),
         }
+    }
+
+    /// A quoted passage on the page named in `payload` (or the one on screen), or a neighbour:
+    /// (its page, its words, the page asked for).
+    fn find_passage(&mut self, payload: &Value, quote: &str, view: Option<View>) -> Result<(usize, Vec<Word>, usize), String> {
+        let near = self.page_arg(payload, "page")?.or_else(|| view.map(|v| self.page(v))).unwrap_or(0);
+        let nth = payload.get("occurrence").and_then(Value::as_u64).map_or(0, |n| n.saturating_sub(1) as usize);
+        // The page named first, then its neighbours (page numbers are easy to get off by one).
+        let order = [0i64, 1, -1, 2, -2];
+        let found = order.iter().find_map(|d| {
+            let p = near as i64 + d;
+            if p < 0 || p as usize >= self.pages() {
+                return None;
+            }
+            let words = self.words(p as usize);
+            find_quote(&words, quote, nth).map(|(a, b)| (p as usize, words[a..=b].to_vec()))
+        });
+        let (page, words) = found.ok_or_else(|| {
+            format!(
+                "\"{quote}\" is not on page {} or the pages around it (quote the page's words exactly, a short phrase is enough; book_read shows the text)",
+                near + 1
+            )
+        })?;
+        Ok((page, words, near))
     }
 
     /// A page as a PNG `w` px wide, with the human's highlights washed over it.
@@ -1536,6 +1716,11 @@ impl Reader {
         img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
         Some(png)
     }
+}
+
+/// Whether a point (page points) is on a highlight, give or take `slack`.
+fn hit(h: &Highlight, x: f32, y: f32, slack: f32) -> bool {
+    h.rects.iter().any(|r| x >= r[0] - slack && x <= r[2] + slack && y >= r[1] - slack && y <= r[3] + slack)
 }
 
 fn mark_alpha(m: &Mark) -> f32 {
@@ -1692,7 +1877,32 @@ mod check {
         }
         let v = b.op("book_look", &json!({"page": 30}), Some(view));
         assert!(v["image"].as_str().unwrap().len() > 10_000);
-        assert_eq!(b.marks.len(), 2);
+        let marks = b.marks.len();
+        // undo, redo, a right click, and the agent doing the same
+        let n = b.state.highlights.len();
+        assert!(matches!(b.undo(), Some(super::Step::Undid(_))));
+        assert_eq!(b.state.highlights.len(), n - 1);
+        assert!(matches!(b.redo(), Some(super::Step::Redid(_))));
+        assert_eq!(b.state.highlights.len(), n);
+        let id = b.highlight_at(view, r.x + 4.0, y).expect("a highlight under the click");
+        assert_eq!(b.remove_highlights(&[id]).len(), 1);
+        assert!(b.highlight_at(view, r.x + 4.0, y).is_none());
+        b.undo();
+        assert_eq!(b.highlight_at(view, r.x + 4.0, y), Some(id));
+        let quote: String = words.iter().filter(|w| w.r[1] > 80.0).take(3).map(|w| w.text.clone()).collect::<Vec<_>>().join(" ");
+        for (op, p) in [
+            ("book_highlight", json!({"page": 30, "quote": quote})),
+            ("book_undo", json!({"times": 2})),
+            ("book_redo", json!({})),
+            ("book_unhighlight", json!({"ids": [id]})),
+            ("book_view", json!({"zoom": 1.5, "trim": false})),
+            ("book_highlights", json!({})),
+        ] {
+            let v = b.op(op, &p, Some(view));
+            assert_eq!(v["ok"], true, "{op}: {v}");
+            println!("{op}: {}\n", v["summary"]);
+        }
+        assert_eq!(marks, 2);
         drop(b);
         let _ = std::fs::remove_dir_all(home);
     }

@@ -536,6 +536,8 @@ pub struct Pad {
     code_pen: bool,
     /// The last ink stroke went on the code (undo and Jev follow it).
     last_ink_code: bool,
+    /// The last highlight made or rubbed out was on the book: undo goes there.
+    last_ink_book: bool,
     code_touch: Option<CodeTouch>,
     code_hover: Option<(f32, f32)>,
     /// A mouse drag is selecting code.
@@ -826,6 +828,7 @@ impl Pad {
             code_cell: code::FONT * 0.6,
             code_pen: false,
             last_ink_code: false,
+            last_ink_book: false,
             code_touch: None,
             code_hover: None,
             code_drag: None,
@@ -1196,6 +1199,9 @@ impl Pad {
         if self.code_shown() {
             return self.code_key(key, cx);
         }
+        if key.ctrl && key.key == "z" && self.book_shown() {
+            return self.perform(if key.shift { Action::Redo } else { Action::Undo }, cx);
+        }
         if self.side.as_ref().is_some_and(|s| s.command.is_none()) && key.ch.as_deref() != Some(":") && self.book_key(key) {
             return;
         }
@@ -1419,13 +1425,34 @@ impl Pad {
         let Some(b) = self.book.as_mut() else { return };
         match b.pen(view, x, y, touching, erase) {
             Some(book::PenUp::Highlighted(text)) => {
+                self.last_ink_book = true;
+                self.last_ink_code = false;
                 if text.is_empty() {
                     self.toast("No text under that: kept as a highlighted area");
                 }
             }
-            Some(book::PenUp::Erased(n)) => self.toast(format!("Removed {n} highlight(s)")),
+            Some(book::PenUp::Erased(n)) => {
+                self.last_ink_book = true;
+                self.last_ink_code = false;
+                self.toast(format!("Removed {n} highlight(s)"));
+            }
             _ => {}
         }
+    }
+
+    /// A right click on the book: the highlight under it goes (ctrl+z brings it back).
+    fn book_right_click(&mut self, x: f32, y: f32) {
+        let (Some(view), Some(b)) = (self.book_view(), self.book.as_mut()) else { return };
+        let Some(id) = b.highlight_at(view, x, y) else { return };
+        let gone = b.remove_highlights(&[id]);
+        self.last_ink_book = true;
+        self.last_ink_code = false;
+        self.focus_side(true);
+        let what = gone.first().filter(|h| !h.text.is_empty()).map_or("the highlight".to_owned(), |h| {
+            let t: String = h.text.chars().take(40).collect();
+            format!("\"{t}{}\"", if h.text.chars().count() > 40 { "…" } else { "" })
+        });
+        self.toast(format!("Removed {what} (ctrl+z brings it back)"));
     }
 
     /// A finger on the book: drags scroll it (and fling it on); a tap gives the panel the keyboard.
@@ -1814,6 +1841,7 @@ impl Pad {
                     }
                     marked = true;
                     self.last_ink_code = true;
+                    self.last_ink_book = false;
                     self.last_ink_change = Some(Instant::now());
                     self.pen_new_ink = true;
                     self.pen_lift_at = Some(Instant::now());
@@ -2121,6 +2149,7 @@ impl Pad {
         self.last_erase = None;
         if changed {
             self.last_ink_code = false;
+            self.last_ink_book = false;
             self.last_ink_change = Some(Instant::now());
             self.dictation_mark(false, erased);
             if self.stroke_by_pen {
@@ -2321,7 +2350,17 @@ impl Pad {
                     self.tool = Tool::Pen;
                 }
             }
-            // Undo follows the ink: on the code while the code panel has the keyboard or was inked last.
+            // Undo follows the ink: on the book's highlights while the book has the keyboard or was marked last.
+            Action::Undo | Action::Redo if self.book_shown() && self.side_open() && (self.side_focused() || self.last_ink_book) => {
+                let step = self.book.as_mut().and_then(|b| if action == Action::Undo { b.undo() } else { b.redo() });
+                self.toast(match step {
+                    Some(book::Step::Undid(w)) => format!("Undid {w}"),
+                    Some(book::Step::Redid(w)) => format!("Redid {w}"),
+                    None if action == Action::Undo => "Nothing to undo in the book".to_owned(),
+                    None => "Nothing to redo in the book".to_owned(),
+                });
+            }
+            // On the code while the code panel has the keyboard or was inked last.
             Action::Undo | Action::Redo if self.code_shown() && self.side_open() && (self.side_focused() || self.last_ink_code) => {
                 if let Some(doc) = self.code.as_mut() {
                     if action == Action::Undo {
@@ -2335,6 +2374,7 @@ impl Pad {
             Action::Undo => {
                 self.history.undo(&mut self.nb.ink);
                 self.last_ink_code = false;
+                self.last_ink_book = false;
                 self.touch();
             }
             Action::Redo => {
@@ -3144,9 +3184,34 @@ impl Pad {
                 json!({"ok": true, "summary": format!("The book is open in the side panel. {}", r["summary"].as_str().unwrap_or(""))})
             }
             op if op.starts_with("book_") => {
+                let mut said = None;
+                if op == "book_view" {
+                    if let Some(look) = payload.get("look").and_then(Value::as_str) {
+                        match book::Look::parse(look) {
+                            Some(l) => {
+                                self.set_book_look(l);
+                                said = Some(format!("look {}", l.as_str()));
+                            }
+                            None => return json!({"ok": false, "error": format!("look is one of dark | light | auto, not {look}")}),
+                        }
+                    }
+                }
+                if op == "book_undo" || op == "book_redo" || op == "book_highlight" || op == "book_unhighlight" {
+                    self.last_ink_book = true;
+                    self.last_ink_code = false;
+                }
                 let view = self.book_view().filter(|_| self.side_open());
+                if let (Some(said), true) = (&said, payload.get("trim").is_none() && payload.get("zoom").is_none() && payload.get("scroll").is_none()) {
+                    return json!({"ok": true, "summary": format!("Book: {said}.")});
+                }
                 match self.book.as_mut() {
-                    Some(b) => b.op(op, payload, view),
+                    Some(b) => {
+                        let mut r = b.op(op, payload, view);
+                        if let (Some(said), Some(sum)) = (said, r["summary"].as_str().map(str::to_owned)) {
+                            r["summary"] = json!(format!("{sum} Also {said}."));
+                        }
+                        r
+                    }
                     None => json!({"ok": false, "error": "no book is open (book_open opens one, or the human types :book <pdf>)"}),
                 }
             }
@@ -7001,6 +7066,15 @@ impl Pad {
                 cx.notify();
             }))
             .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window);
+                    this.book_right_click(f32::from(ev.position.x), f32::from(ev.position.y));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     this.focus.focus(window);
@@ -7428,6 +7502,11 @@ fn tool_verb(name: &str) -> &str {
             "book_look" => "Looked at page",
             "book_mark" => "Marked",
             "book_goto" => "Turned to",
+            "book_highlight" => "Highlighted",
+            "book_unhighlight" => "Removed highlight",
+            "book_undo" => "Undid in the book",
+            "book_redo" => "Redid in the book",
+            "book_view" => "Changed the book's view",
             "code_edit" => "Edited code",
             other => other,
     }
