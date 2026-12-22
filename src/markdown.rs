@@ -378,7 +378,29 @@ pub fn warm_up() {
     });
 }
 
-fn code_block(lang: &str, text: &str, _source: &str) -> Block {
+/// A fenced block, highlighted (or drawn) once per content and look: a reply streaming in is
+/// parsed again on every token, and its finished blocks need not be highlighted again.
+fn code_block(lang: &str, text: &str, source: &str) -> Block {
+    use std::hash::{Hash, Hasher};
+    thread_local!(static DONE: std::cell::RefCell<std::collections::HashMap<u64, Block>> = Default::default());
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (lang, text, crate::theme::dark()).hash(&mut h);
+    let key = h.finish();
+    if let Some(b) = DONE.with(|d| d.borrow().get(&key).cloned()) {
+        return b;
+    }
+    let block = highlight_block(lang, text, source);
+    DONE.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.len() > 600 {
+            d.clear();
+        }
+        d.insert(key, block.clone());
+    });
+    block
+}
+
+fn highlight_block(lang: &str, text: &str, _source: &str) -> Block {
     if lang == "svg" {
         return match render_svg(text) {
             Ok((path, width, height)) => Block::Svg {
