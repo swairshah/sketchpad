@@ -8189,6 +8189,33 @@ impl Pad {
     }
 }
 
+impl Pad {
+    /// Where blocks 0..=`upto` sit at the column's current width, laid out now instead of read
+    /// back from the last paint.
+    fn premeasure(&mut self, upto: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let z = self.zoom;
+        let n = self.nb.blocks.len();
+        let mut top = COLUMN_TOP;
+        let mut tops = Vec::with_capacity(upto.min(n) + 1);
+        for (i, b) in self.nb.blocks.iter().enumerate().take(upto + 1) {
+            let mut el = div().w(zp(col_w())).relative().child(self.render_block(i, b)).into_any_element();
+            let space = gpui::size(gpui::AvailableSpace::Definite(zp(col_w())), gpui::AvailableSpace::MaxContent);
+            let h = f32::from(el.layout_as_root(space, window, cx).height) / z;
+            tops.push((top, h));
+            top += h + BLOCK_GAP;
+        }
+        let mut m = self.measured.borrow_mut();
+        m.blocks.resize(n + 1, (0.0, 0.0));
+        for (i, t) in tops.into_iter().enumerate() {
+            m.blocks[i] = t;
+        }
+        if upto >= n {
+            // The composer: only its top is known without laying it out.
+            m.blocks[n].0 = top + if self.ink_room() > 0.0 { self.ink_room() + BLOCK_GAP } else { 0.0 };
+        }
+    }
+}
+
 fn notebook_column() -> gpui::Div {
     div()
         .font_family(sans())
@@ -8229,6 +8256,11 @@ impl Render for Pad {
         let room = (vw - 2.0 * margin) / self.zoom;
         COL.with(|c| c.set(room.clamp(COL_W * 0.4, COL_W)));
         if let Some((i, frac, fy, left)) = self.keep_view.take() {
+            if left == 4 {
+                // The text rewraps this frame: measure it at the new width before painting, so no frame
+                // is painted at a scroll worked out from where the blocks were.
+                self.premeasure(i, window, cx);
+            }
             if let Some(&(top, h)) = self.measured.borrow().blocks.get(i) {
                 let y = if frac <= 1.0 { top + frac * h } else { top + h + (frac - 1.0) / self.zoom };
                 self.scroll = (y - fy / self.zoom).max(0.0);
