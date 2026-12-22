@@ -536,6 +536,8 @@ pub struct Pad {
     code_pen: bool,
     /// The last ink stroke went on the code (undo and Jev follow it).
     last_ink_code: bool,
+    /// The column's width and zoom when it was last drawn: blocks off screen are left out only while they hold.
+    culled_geom: (f32, f32),
     /// The last highlight made or rubbed out was on the book: undo goes there.
     last_ink_book: bool,
     /// The menu a right click opened on a highlight: its id, and where (window px).
@@ -835,6 +837,7 @@ impl Pad {
             code_pen: false,
             last_ink_code: false,
             last_ink_book: false,
+            culled_geom: (0.0, 0.0),
             book_menu: None,
             book_note: None,
             book_swallow: false,
@@ -8622,10 +8625,30 @@ impl Render for Pad {
         if let Some(c) = &self.comment {
             self.comment_rows = editor_layout(window, &c.editor, col_w() - EDITOR_GUTTER - 24.0);
         }
+        // Blocks well off screen are not laid out or painted: a spacer of their measured height
+        // stands in, and what was measured of them (anchors, text) is kept. Every block is drawn
+        // whenever the column's geometry changes, so the heights stay true.
+        let geom = (col_w(), self.zoom);
+        let cull = {
+            let m = self.measured.borrow();
+            let vh = self.vh();
+            let (lo, hi) = (self.scroll - vh, self.scroll + 2.0 * vh);
+            let target = self.scroll_target.filter(|t| *t != f32::MAX);
+            let ok = self.culled_geom == geom && !self.opening_notebook;
+            (0..self.nb.blocks.len())
+                .map(|i| {
+                    let Some(&(top, h)) = m.blocks.get(i).filter(|_| ok) else { return None };
+                    let near = |at: f32| top + h >= at - vh && top <= at + 2.0 * vh;
+                    (h > 0.0 && (top + h < lo || top > hi) && !target.is_some_and(near)).then_some(h)
+                })
+                .collect::<Vec<Option<f32>>>()
+        };
+        self.culled_geom = geom;
         {
             let mut m = self.measured.borrow_mut();
-            m.anchors.clear();
-            m.layouts.clear();
+            let kept = |a: &Anchor| cull.get(a.block).is_some_and(|c| c.is_some());
+            m.anchors.retain(|a, _| kept(a));
+            m.layouts.retain(|a, _| kept(a));
             m.comment = None;
         }
         // Measure the incoming conversation before its first paint. The outgoing
@@ -8764,6 +8787,14 @@ impl Render for Pad {
         let mut column = notebook_column().absolute().left(px(col_left)).top(px(-scroll * z));
         for (i, block) in self.nb.blocks.iter().enumerate() {
             let m = self.measured.clone();
+            if let Some(h) = cull[i] {
+                column = column.child(div().relative().h(zp(h)).child(probe(move |b| {
+                    if let Some(slot) = m.borrow_mut().blocks.get_mut(i) {
+                        slot.0 = f32::from(b.origin.y) / z + scroll;
+                    }
+                })));
+                continue;
+            }
             column = column.child(
                 div()
                     .relative()
